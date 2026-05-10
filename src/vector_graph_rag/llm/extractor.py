@@ -2,9 +2,11 @@
 Triplet extraction using LLM prompt engineering.
 """
 
+import contextvars
 import json
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Optional
 
 from openai import OpenAI
@@ -214,20 +216,40 @@ class TripletExtractor:
         """
         Extract triplets from multiple documents.
 
-        Args:
-            documents: List of langchain Document objects to process.
-            show_progress: Whether to show progress bar.
-
-        Returns:
-            Documents with extracted triplets stored in metadata["triplets"].
+        When ``settings.triplet_extraction_workers > 1`` the per-document LLM calls
+        run on a ``ThreadPoolExecutor``; each task inherits a copy of the caller's
+        ``contextvars`` so external contextual state (e.g. cost trackers, stage
+        labels) set up by the caller propagates into worker threads.
         """
-        iterator = tqdm(documents, desc="Extracting triplets") if show_progress else documents
+        workers = max(1, int(getattr(self.settings, "triplet_extraction_workers", 1) or 1))
 
-        for doc in iterator:
+        def work(doc: Document) -> None:
             triplets = self.extract(doc.page_content)
-            # Store triplets as list of [subject, predicate, object] in metadata
             doc.metadata["triplets"] = [[t.subject, t.predicate, t.object] for t in triplets]
 
+        if workers == 1 or len(documents) <= 1:
+            iterator = tqdm(documents, desc="Extracting triplets") if show_progress else documents
+            for doc in iterator:
+                work(doc)
+            return documents
+
+        progress = tqdm(total=len(documents), desc="Extracting triplets") if show_progress else None
+        with ThreadPoolExecutor(max_workers=min(workers, len(documents))) as pool:
+            # Fresh Context per task: `Context.run` is not reentrant, so a single shared
+            # context object cannot fan out across worker threads. copy_context() here
+            # captures the caller's ContextVar snapshot once per document, which is what
+            # downstream cost trackers / stage labels need.
+            futures = [
+                pool.submit(contextvars.copy_context().run, work, d) for d in documents
+            ]
+            try:
+                for fut in as_completed(futures):
+                    fut.result()
+                    if progress is not None:
+                        progress.update(1)
+            finally:
+                if progress is not None:
+                    progress.close()
         return documents
 
 

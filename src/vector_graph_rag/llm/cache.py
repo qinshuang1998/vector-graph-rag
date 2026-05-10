@@ -7,6 +7,7 @@ Uses MD5 hashing of the prompt to create unique cache keys.
 
 import hashlib
 import json
+import threading
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -37,6 +38,9 @@ class LLMCache:
         self.cache_dir = Path(cache_dir or "./llm_cache")
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._cache: Dict[str, Dict[str, str]] = {}
+        # Protects both the in-memory dict and the JSON file rewrite; needed once
+        # TripletExtractor.extract_from_documents runs the per-doc LLM loop concurrently.
+        self._lock = threading.Lock()
 
     def _get_cache_file(self, model_name: str) -> Path:
         """Get the cache file path for a model."""
@@ -78,40 +82,22 @@ class LLMCache:
     def get(
         self, model_name: str, prompt: str, temperature: float = 0.0, **kwargs
     ) -> Optional[str]:
-        """
-        Get cached response for a prompt.
-
-        Args:
-            model_name: The model name.
-            prompt: The prompt text.
-            temperature: Temperature setting.
-            **kwargs: Additional parameters to include in cache key.
-
-        Returns:
-            Cached response if exists, None otherwise.
-        """
-        cache = self._load_cache(model_name)
+        """Get cached response for a prompt."""
         hash_key = self._compute_hash(prompt, temperature, **kwargs)
-        return cache.get(hash_key)
+        with self._lock:
+            cache = self._load_cache(model_name)
+            return cache.get(hash_key)
 
     def set(
         self, model_name: str, prompt: str, response: str, temperature: float = 0.0, **kwargs
     ) -> None:
-        """
-        Cache a response for a prompt.
-
-        Args:
-            model_name: The model name.
-            prompt: The prompt text.
-            response: The response to cache.
-            temperature: Temperature setting.
-            **kwargs: Additional parameters to include in cache key.
-        """
-        cache = self._load_cache(model_name)
+        """Cache a response for a prompt."""
         hash_key = self._compute_hash(prompt, temperature, **kwargs)
-        cache[hash_key] = response
-        self._cache[model_name] = cache
-        self._save_cache(model_name)
+        with self._lock:
+            cache = self._load_cache(model_name)
+            cache[hash_key] = response
+            self._cache[model_name] = cache
+            self._save_cache(model_name)
 
     def clear(self, model_name: Optional[str] = None) -> None:
         """
@@ -121,16 +107,17 @@ class LLMCache:
             model_name: If provided, clear only that model's cache.
                        If None, clear all caches.
         """
-        if model_name:
-            cache_file = self._get_cache_file(model_name)
-            if cache_file.exists():
-                cache_file.unlink()
-            if model_name in self._cache:
-                del self._cache[model_name]
-        else:
-            for f in self.cache_dir.glob("*.json"):
-                f.unlink()
-            self._cache.clear()
+        with self._lock:
+            if model_name:
+                cache_file = self._get_cache_file(model_name)
+                if cache_file.exists():
+                    cache_file.unlink()
+                if model_name in self._cache:
+                    del self._cache[model_name]
+            else:
+                for f in self.cache_dir.glob("*.json"):
+                    f.unlink()
+                self._cache.clear()
 
     def get_stats(self) -> Dict[str, int]:
         """Get cache statistics."""

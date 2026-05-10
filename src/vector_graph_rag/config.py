@@ -102,6 +102,16 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(default=0.0, description="Temperature for LLM generation")
     llm_max_retries: int = Field(default=3, description="Maximum retries for LLM API calls")
     use_llm_cache: bool = Field(default=True, description="Whether to use LLM response caching")
+    triplet_extraction_workers: int = Field(
+        default=1,
+        description=(
+            "Thread-pool size for the per-document triplet extraction loop in "
+            "TripletExtractor.extract_from_documents. 1 keeps the original serial behavior; "
+            "higher values issue LLM calls concurrently. External callers that also rate-"
+            "limit LLM calls (e.g. via a shared semaphore in a monkey-patched client) can "
+            "set this liberally and let the outer limiter throttle."
+        ),
+    )
 
     # Processing Settings
     batch_size: int = Field(default=32, description="Batch size for embedding and insertion")
