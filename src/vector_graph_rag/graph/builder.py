@@ -2,6 +2,7 @@
 Graph builder for constructing knowledge graph structures from extracted triplets.
 """
 
+import hashlib
 import uuid
 from collections import defaultdict
 from typing import Dict, List, Optional
@@ -20,6 +21,24 @@ from vector_graph_rag.models import (
 def generate_id() -> str:
     """Generate a unique ID using UUID4."""
     return str(uuid.uuid4())
+
+
+def entity_id_for(normalized_name: str) -> str:
+    """Deterministic ID derived from the normalized entity name.
+
+    Same entity name across separate ingest calls maps to the same ID so
+    append-mode upsert into Milvus dedups cleanly.
+    """
+    return "ent_" + hashlib.md5(normalized_name.encode("utf-8")).hexdigest()[:16]
+
+
+def relation_id_for(relation_text: str) -> str:
+    """Deterministic ID derived from the normalized ``{subject} {predicate} {object}`` text.
+
+    Same triplet across separate ingest calls maps to the same ID so append-mode
+    upsert dedups cleanly.
+    """
+    return "rel_" + hashlib.md5(relation_text.encode("utf-8")).hexdigest()[:16]
 
 
 class GraphBuilder:
@@ -77,7 +96,7 @@ class GraphBuilder:
         """Add an entity and return its ID."""
         normalized = processing_phrases(entity_name)
         if normalized not in self.entity_name_to_id:
-            entity_id = generate_id()
+            entity_id = entity_id_for(normalized)
             self.entities[entity_id] = normalized
             self.entity_ids.append(entity_id)
             self.entity_name_to_id[normalized] = entity_id
@@ -103,7 +122,7 @@ class GraphBuilder:
         relation_text = f"{subject} {predicate} {obj}"
 
         if relation_text not in self.relation_text_to_id:
-            relation_id = generate_id()
+            relation_id = relation_id_for(relation_text)
             self.relations[relation_id] = relation_text
             self.relation_ids.append(relation_id)
             self.relation_text_to_id[relation_text] = relation_id

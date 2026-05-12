@@ -159,6 +159,7 @@ class MilvusStore:
         metadatas: Optional[List[Dict[str, Any]]] = None,
         batch_size: Optional[int] = None,
         show_progress: bool = False,
+        use_upsert: bool = False,
     ) -> None:
         """Insert data into a collection with optional metadata.
 
@@ -170,6 +171,10 @@ class MilvusStore:
             metadatas: Optional list of metadata dicts.
             batch_size: Batch size for insertion.
             show_progress: Whether to show progress bar.
+            use_upsert: If True, use ``client.upsert`` so duplicate primary keys
+                overwrite the existing row instead of erroring/duplicating —
+                used by append-mode ingest where deterministic IDs may collide
+                with rows from a previous ingest call.
         """
         batch_size = batch_size or self.settings.batch_size
 
@@ -177,7 +182,8 @@ class MilvusStore:
         iterator = range(0, len(ids), batch_size)
 
         if show_progress:
-            iterator = tqdm(iterator, total=total_batches, desc=f"Inserting to {collection_name}")
+            verb = "Upserting" if use_upsert else "Inserting"
+            iterator = tqdm(iterator, total=total_batches, desc=f"{verb} to {collection_name}")
 
         for start_idx in iterator:
             end_idx = min(start_idx + batch_size, len(ids))
@@ -196,7 +202,10 @@ class MilvusStore:
                     if idx < len(metadatas):
                         data.update(metadatas[idx])
 
-            self.client.insert(collection_name=collection_name, data=batch_data)
+            if use_upsert:
+                self.client.upsert(collection_name=collection_name, data=batch_data)
+            else:
+                self.client.insert(collection_name=collection_name, data=batch_data)
 
     def _insert_entities(
         self,
@@ -205,6 +214,7 @@ class MilvusStore:
         embeddings: Optional[List[List[float]]] = None,
         metadatas: Optional[List[Dict[str, Any]]] = None,
         show_progress: bool = False,
+        use_upsert: bool = False,
     ) -> List[str]:
         """
         Insert entities into the entity collection.
@@ -242,6 +252,7 @@ class MilvusStore:
             embeddings,
             metadatas=metadatas,
             show_progress=show_progress,
+            use_upsert=use_upsert,
         )
         return ids
 
@@ -252,6 +263,7 @@ class MilvusStore:
         embeddings: Optional[List[List[float]]] = None,
         metadatas: Optional[List[Dict[str, Any]]] = None,
         show_progress: bool = False,
+        use_upsert: bool = False,
     ) -> List[str]:
         """
         Insert relations into the relation collection.
@@ -292,6 +304,7 @@ class MilvusStore:
             embeddings,
             metadatas=metadatas,
             show_progress=show_progress,
+            use_upsert=use_upsert,
         )
         return ids
 
@@ -302,6 +315,7 @@ class MilvusStore:
         embeddings: Optional[List[List[float]]] = None,
         metadatas: Optional[List[Dict[str, Any]]] = None,
         show_progress: bool = False,
+        use_upsert: bool = False,
     ) -> List[str]:
         """
         Insert passages into the passage collection.
@@ -337,6 +351,7 @@ class MilvusStore:
             embeddings,
             metadatas=metadatas,
             show_progress=show_progress,
+            use_upsert=use_upsert,
         )
         return ids
 

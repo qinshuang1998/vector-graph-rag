@@ -4,7 +4,7 @@ Main Vector Graph RAG class with user-friendly API.
 
 import logging
 import uuid
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from vector_graph_rag.config import Settings
 from vector_graph_rag.graph.builder import GraphBuilder
@@ -217,6 +217,7 @@ class VectorGraphRAG:
         metadatas: Optional[List[dict]] = None,
         extract_triplets: bool = True,
         show_progress: bool = True,
+        mode: Literal["rebuild", "append"] = "rebuild",
     ) -> ExtractionResult:
         """
         Add text strings to the knowledge base.
@@ -253,7 +254,10 @@ class VectorGraphRAG:
             documents.append(Document(page_content=text, metadata=metadata, id=doc_id))
 
         return self.add_documents(
-            documents, extract_triplets=extract_triplets, show_progress=show_progress
+            documents,
+            extract_triplets=extract_triplets,
+            show_progress=show_progress,
+            mode=mode,
         )
 
     def add_documents(
@@ -261,6 +265,7 @@ class VectorGraphRAG:
         documents: List[Document],
         extract_triplets: bool = True,
         show_progress: bool = True,
+        mode: Literal["rebuild", "append"] = "rebuild",
     ) -> ExtractionResult:
         """
         Add Document objects to the knowledge base.
@@ -277,6 +282,14 @@ class VectorGraphRAG:
                        Pre-extracted triplets can be stored in metadata["triplets"].
             extract_triplets: Whether to extract triplets using LLM.
             show_progress: Whether to show progress bars.
+            mode: ``"rebuild"`` (default) drops + recreates the Milvus
+                collections — the existing destructive behavior — and is the
+                right choice when ``documents`` is the complete corpus.
+                ``"append"`` keeps existing rows, upserts the new ones, and
+                merges entity/relation adjacency lists with any existing rows
+                so prior graph navigation links survive. Append relies on
+                deterministic entity/relation IDs (md5 of normalized name /
+                triplet text) so duplicate concepts collapse onto the same row.
 
         Returns:
             ExtractionResult with graph statistics.
@@ -368,14 +381,35 @@ class VectorGraphRAG:
                 }
             )
 
-        # Drop and recreate collections for fresh data
-        self._store.drop_collections()
-        self._store.create_collections(drop_existing=True)
+        # Mode-dependent collection prep:
+        # - rebuild: legacy destructive path; the caller is presenting the
+        #   complete corpus, so we drop + recreate.
+        # - append: keep existing rows. We still call create_collections with
+        #   drop_existing=False so it's a no-op if collections already exist
+        #   and a fresh create if this is the first ingest.
+        if mode == "rebuild":
+            self._store.drop_collections()
+            self._store.create_collections(drop_existing=True)
+        elif mode == "append":
+            self._store.create_collections(drop_existing=False)
+            # Union new entity/relation adjacency lists with whatever already
+            # lives in Milvus under the same id. Without this, upserting a
+            # repeat entity would clobber its prior relation_ids/passage_ids
+            # and break graph traversal for older cases.
+            self._merge_entity_adjacency_with_existing(
+                self._graph_builder.entity_ids, entity_metadatas
+            )
+            self._merge_relation_adjacency_with_existing(
+                self._graph_builder.relation_ids, relation_metadatas
+            )
+        else:
+            raise ValueError(f"unknown mode={mode!r}; expected 'rebuild' or 'append'")
 
-        # Insert into Milvus
+        # Insert / upsert into Milvus
         if show_progress:
-            logger.info("Inserting into Milvus...")
+            logger.info("Writing to Milvus (mode=%s)...", mode)
 
+        use_upsert = mode == "append"
         # Use private methods for entities and relations
         self._store._insert_entities(
             entity_texts,
@@ -383,6 +417,7 @@ class VectorGraphRAG:
             embeddings=entity_embeddings,
             metadatas=entity_metadatas,
             show_progress=show_progress,
+            use_upsert=use_upsert,
         )
         self._store._insert_relations(
             relation_texts,
@@ -390,6 +425,7 @@ class VectorGraphRAG:
             embeddings=relation_embeddings,
             metadatas=relation_metadatas,
             show_progress=show_progress,
+            use_upsert=use_upsert,
         )
         self._store.insert_passages(
             passage_texts,
@@ -397,6 +433,7 @@ class VectorGraphRAG:
             embeddings=passage_embeddings,
             metadatas=passage_metadatas,
             show_progress=show_progress,
+            use_upsert=use_upsert,
         )
 
         # Reset retriever to pick up new knowledge graph
@@ -404,10 +441,75 @@ class VectorGraphRAG:
 
         return self._extraction_result
 
+    @staticmethod
+    def _union_preserve_order(existing: List[str], new: List[str]) -> List[str]:
+        """Union of two id lists preserving the order of ``existing`` first, then
+        appending ids from ``new`` that aren't already present."""
+        seen = set(existing)
+        merged = list(existing)
+        for x in new:
+            if x not in seen:
+                merged.append(x)
+                seen.add(x)
+        return merged
+
+    def _merge_entity_adjacency_with_existing(
+        self, ids: List[str], metadatas: List[dict]
+    ) -> None:
+        """Append-mode prep: for each entity id already in Milvus, union its
+        stored ``relation_ids``/``passage_ids`` into the new metadata dict so the
+        upcoming upsert doesn't lose prior adjacency. Mutates ``metadatas`` in
+        place."""
+        if not ids:
+            return
+        existing = self._store._get_entities_by_ids(ids)
+        if not existing:
+            return
+        by_id = {row["id"]: row for row in existing}
+        for entity_id, meta in zip(ids, metadatas):
+            prev = by_id.get(entity_id)
+            if not prev:
+                continue
+            meta["relation_ids"] = self._union_preserve_order(
+                list(prev.get("relation_ids") or []),
+                list(meta.get("relation_ids") or []),
+            )
+            meta["passage_ids"] = self._union_preserve_order(
+                list(prev.get("passage_ids") or []),
+                list(meta.get("passage_ids") or []),
+            )
+
+    def _merge_relation_adjacency_with_existing(
+        self, ids: List[str], metadatas: List[dict]
+    ) -> None:
+        """Append-mode prep: for each relation id already in Milvus, union its
+        stored ``entity_ids``/``passage_ids`` into the new metadata dict. Mutates
+        ``metadatas`` in place. ``subject``/``predicate``/``object`` are
+        deterministic from the relation text, so we keep the new values."""
+        if not ids:
+            return
+        existing = self._store._get_relations_by_ids(ids)
+        if not existing:
+            return
+        by_id = {row["id"]: row for row in existing}
+        for relation_id, meta in zip(ids, metadatas):
+            prev = by_id.get(relation_id)
+            if not prev:
+                continue
+            meta["entity_ids"] = self._union_preserve_order(
+                list(prev.get("entity_ids") or []),
+                list(meta.get("entity_ids") or []),
+            )
+            meta["passage_ids"] = self._union_preserve_order(
+                list(prev.get("passage_ids") or []),
+                list(meta.get("passage_ids") or []),
+            )
+
     def add_documents_with_triplets(
         self,
         documents: List[dict],
         show_progress: bool = True,
+        mode: Literal["rebuild", "append"] = "rebuild",
     ) -> ExtractionResult:
         """
         Add documents with pre-extracted triplets.
@@ -449,7 +551,9 @@ class VectorGraphRAG:
                 )
             )
 
-        return self.add_documents(docs, extract_triplets=False, show_progress=show_progress)
+        return self.add_documents(
+            docs, extract_triplets=False, show_progress=show_progress, mode=mode
+        )
 
     def query(
         self,

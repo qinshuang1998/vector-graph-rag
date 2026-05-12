@@ -80,6 +80,17 @@ print(result.answer)
 
 > **Note:** Set `OPENAI_API_KEY` environment variable before running.
 
+> **Fork extension — incremental ingest.** `add_documents` / `add_texts` /
+> `add_documents_with_triplets` accept a `mode` parameter:
+> - `mode="rebuild"` (default) — original behavior; drops + recreates Milvus
+>   collections, then inserts.
+> - `mode="append"` — upserts into existing collections and merges
+>   entity/relation adjacency lists with rows already in Milvus. Relies on
+>   deterministic entity/relation IDs (`md5(normalized_name)` /
+>   `md5("{subject} {predicate} {object}")`) so duplicate concepts collapse
+>   onto the same row across separate ingest calls. Last-write-wins on entity
+>   description; no description merging.
+
 <details>
 <summary>📄 <b>With pre-extracted triplets</b> — click to expand</summary>
 
