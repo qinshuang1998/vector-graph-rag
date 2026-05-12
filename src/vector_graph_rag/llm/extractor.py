@@ -7,10 +7,21 @@ import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
-from openai import OpenAI
-from tenacity import retry, stop_after_attempt, wait_exponential
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    InternalServerError,
+    OpenAI,
+    RateLimitError,
+)
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
 from tqdm import tqdm
 
 from vector_graph_rag.config import Settings, get_settings
@@ -18,6 +29,119 @@ from vector_graph_rag.llm.cache import LLMCache, get_llm_cache
 from vector_graph_rag.models import Document, Triplet
 
 logger = logging.getLogger(__name__)
+
+
+# Only retry on transient server/network errors. Schema-validation failures,
+# auth errors, and other 4xx responses should fail fast instead of burning
+# attempts on something that won't recover. ~3 min total budget across
+# 6 attempts absorbs the 502/503 bursts seen mid-ingest.
+_TRANSIENT_ERRORS = (
+    InternalServerError,
+    APIConnectionError,
+    APITimeoutError,
+    RateLimitError,
+)
+_retry_transient = retry(
+    stop=stop_after_attempt(6),
+    wait=wait_exponential(multiplier=2, min=4, max=60),
+    retry=retry_if_exception_type(_TRANSIENT_ERRORS),
+    reraise=True,
+)
+
+
+_TRIPLET_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "triplets": {
+            "type": "array",
+            "items": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 3,
+                "maxItems": 3,
+            },
+        },
+    },
+    "required": ["triplets"],
+    "additionalProperties": False,
+}
+
+_NER_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "named_entities": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+    },
+    "required": ["named_entities"],
+    "additionalProperties": False,
+}
+
+
+def _strip_json_fence(text: str) -> str:
+    """Return the first ``{...}`` block inside ``text``, stripping any markdown fences.
+
+    No-op when ``text`` is already pure JSON. Kept as defence-in-depth for
+    OpenAI-compatible gateways that ignore ``text.format.type=json_schema`` and
+    still wrap output in ```` ```json ... ``` ```` (observed with Claude routed
+    through some gateways).
+    """
+    s = text.strip()
+    if not s.startswith("```"):
+        return text
+    start = s.find("{")
+    end = s.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return text
+    return s[start : end + 1]
+
+
+def _responses_json_call(
+    client: OpenAI,
+    model: str,
+    prompt_text: str,
+    schema_name: str,
+    schema: Dict[str, Any],
+) -> str:
+    """Invoke the Responses API with strict JSON schema and return the raw JSON string.
+
+    Why this exists (and is the default path for triplet extraction and NER):
+
+    * Some OpenAI-compatible gateways do not translate the Chat Completions
+      ``response_format={"type": "json_object"}`` flag into Claude's native JSON
+      mode, so Claude returns a ```` ```json ... ``` ```` fenced block that
+      ``json.loads`` rejects → silently empty triplets / NER results.
+    * The Responses API with ``text.format.type=json_schema`` is the
+      gateway-agnostic way to force schema-valid output. The fence-stripper is
+      kept as belt-and-braces.
+    """
+    resp = client.responses.create(
+        model=model,
+        input=[
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": prompt_text}],
+            }
+        ],
+        text={
+            "format": {
+                "type": "json_schema",
+                "name": schema_name,
+                "schema": schema,
+                "strict": True,
+            }
+        },
+    )
+    texts: List[str] = []
+    for item in resp.output:
+        if getattr(item, "type", None) != "message":
+            continue
+        for block in item.content:
+            if getattr(block, "type", None) == "output_text" and block.text:
+                texts.append(block.text)
+    raw = "".join(texts).strip() or "{}"
+    return _strip_json_fence(raw)
 
 
 def processing_phrases(phrase: str) -> str:
@@ -136,34 +260,31 @@ class TripletExtractor:
         """Build the full prompt for caching."""
         return f"{EXTRACTION_SYSTEM_PROMPT}\n\n{EXTRACTION_EXAMPLE_INPUT}\n\n{EXTRACTION_EXAMPLE_OUTPUT}\n\nText: {text}"
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-    )
+    @_retry_transient
     def _call_llm(self, text: str) -> str:
-        """Call LLM API with retry logic and caching."""
+        """Call LLM API with retry logic and caching.
+
+        Uses the Responses API with strict ``json_schema`` rather than Chat
+        Completions + ``response_format=json_object``. See
+        :func:`_responses_json_call` for the rationale.
+        """
         prompt = self._build_prompt(text)
 
-        # Check cache
         if self.cache:
             cached = self.cache.get(self.model, prompt, self.temperature)
             if cached is not None:
-                return cached
+                return _strip_json_fence(cached)
 
-        response = self.client.chat.completions.create(
-            model=self.model,
-            temperature=self.temperature,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
-                {"role": "user", "content": EXTRACTION_EXAMPLE_INPUT},
-                {"role": "assistant", "content": EXTRACTION_EXAMPLE_OUTPUT},
-                {"role": "user", "content": f"Text: {text}"},
-            ],
+        prompt_text = (
+            f"{EXTRACTION_SYSTEM_PROMPT}\n\n"
+            f"Example input:\n{EXTRACTION_EXAMPLE_INPUT}\n"
+            f"Example output:\n{EXTRACTION_EXAMPLE_OUTPUT}\n\n"
+            f"Text: {text}"
         )
-        result = response.choices[0].message.content or "{}"
+        result = _responses_json_call(
+            self.client, self.model, prompt_text, "triplet_result", _TRIPLET_SCHEMA
+        )
 
-        # Store in cache
         if self.cache:
             self.cache.set(self.model, prompt, result, self.temperature)
 
@@ -339,10 +460,7 @@ class EntityExtractor:
         """Build prompt for caching."""
         return f"{NER_SYSTEM_PROMPT}\n\n{NER_ONE_SHOT_INPUT}\n{NER_ONE_SHOT_OUTPUT}\n\n{NER_TEMPLATE.format(question)}"
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-    )
+    @_retry_transient
     def extract(self, question: str) -> List[str]:
         """
         Extract named entities from a question.
@@ -360,32 +478,26 @@ class EntityExtractor:
 
         prompt = self._build_prompt(question)
 
-        # Check LLM cache
         if self.cache:
             cached = self.cache.get(self.model, prompt, temperature=0)
             if cached is not None:
                 try:
-                    data = json.loads(cached)
+                    data = json.loads(_strip_json_fence(cached))
                     entities = data.get("named_entities", data.get("entities", []))
                     return [processing_phrases(str(e)) for e in entities if e]
                 except (json.JSONDecodeError, KeyError):
                     pass
 
-        response = self.client.chat.completions.create(
-            model=self.model,
-            temperature=0,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": NER_SYSTEM_PROMPT},
-                {"role": "user", "content": NER_ONE_SHOT_INPUT},
-                {"role": "assistant", "content": NER_ONE_SHOT_OUTPUT},
-                {"role": "user", "content": NER_TEMPLATE.format(question)},
-            ],
+        prompt_text = (
+            f"{NER_SYSTEM_PROMPT}\n\n"
+            f"Example input:\n{NER_ONE_SHOT_INPUT}\n"
+            f"Example output:\n{NER_ONE_SHOT_OUTPUT}\n\n"
+            f"{NER_TEMPLATE.format(question)}"
+        )
+        content = _responses_json_call(
+            self.client, self.model, prompt_text, "ner_result", _NER_SCHEMA
         )
 
-        content = response.choices[0].message.content or "{}"
-
-        # Store in cache
         if self.cache:
             self.cache.set(self.model, prompt, content, temperature=0)
 

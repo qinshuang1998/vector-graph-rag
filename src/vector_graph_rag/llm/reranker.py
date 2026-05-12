@@ -3,13 +3,102 @@ LLM-based reranking for candidate relations.
 """
 
 import json
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from openai import OpenAI
-from tenacity import retry, stop_after_attempt, wait_exponential
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    InternalServerError,
+    OpenAI,
+    RateLimitError,
+)
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from vector_graph_rag.config import Settings, get_settings
 from vector_graph_rag.llm.cache import LLMCache, get_llm_cache
+
+
+# Only retry on transient server/network errors — same policy as the extractor.
+# Schema-validation / auth / 4xx errors fail fast.
+_TRANSIENT_ERRORS = (
+    InternalServerError,
+    APIConnectionError,
+    APITimeoutError,
+    RateLimitError,
+)
+_retry_transient = retry(
+    stop=stop_after_attempt(6),
+    wait=wait_exponential(multiplier=2, min=4, max=60),
+    retry=retry_if_exception_type(_TRANSIENT_ERRORS),
+    reraise=True,
+)
+
+
+_RERANK_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "thought_process": {"type": "string"},
+        "useful_relations": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+    },
+    "required": ["thought_process", "useful_relations"],
+    "additionalProperties": False,
+}
+
+
+def _strip_json_fence(text: str) -> str:
+    """Strip ```` ```json ... ``` ```` fences if a gateway ignores ``json_schema``."""
+    s = text.strip()
+    if not s.startswith("```"):
+        return text
+    start = s.find("{")
+    end = s.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return text
+    return s[start : end + 1]
+
+
+def _responses_json_call(
+    client: OpenAI,
+    model: str,
+    prompt_text: str,
+    schema_name: str,
+    schema: Dict[str, Any],
+) -> str:
+    """Responses API + strict ``json_schema`` — see extractor module for rationale."""
+    resp = client.responses.create(
+        model=model,
+        input=[
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": prompt_text}],
+            }
+        ],
+        text={
+            "format": {
+                "type": "json_schema",
+                "name": schema_name,
+                "schema": schema,
+                "strict": True,
+            }
+        },
+    )
+    texts: List[str] = []
+    for item in resp.output:
+        if getattr(item, "type", None) != "message":
+            continue
+        for block in item.content:
+            if getattr(block, "type", None) == "output_text" and block.text:
+                texts.append(block.text)
+    raw = "".join(texts).strip() or "{}"
+    return _strip_json_fence(raw)
 
 RERANK_EXAMPLE_1_INPUT = """I will provide you with a set of relationship descriptions from a knowledge graph. Select exactly 5 relationships most useful for answering this multi-hop question.
 
@@ -159,51 +248,46 @@ class LLMReranker:
         )
         return f"{examples}{RERANK_PROMPT_TEMPLATE.format(question=query, relation_descriptions=relation_descriptions)}"
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-    )
+    @_retry_transient
     def _call_llm(self, query: str, relation_descriptions: str) -> str:
-        """Call LLM API with retry logic and caching."""
+        """Call LLM API with retry logic and caching.
+
+        Uses the Responses API with strict ``json_schema``. This replaces a
+        prior Chat Completions + ``response_format=json_object`` path that had
+        two failure modes:
+
+        * For non-``gpt-5`` models it set ``stop=["\\n\\n"]``, which truncated
+          valid JSON whenever the model's ``thought_process`` contained a blank
+          line — produced a silently empty rerank.
+        * Some OpenAI-compatible gateways did not translate ``json_object``
+          into Claude's native JSON mode, so Claude wrapped the response in a
+          ```` ```json ... ``` ```` block that ``json.loads`` rejected.
+        """
         prompt = RERANK_PROMPT_TEMPLATE.format(
             question=query,
             relation_descriptions=relation_descriptions,
         )
         cache_key = self._build_prompt(query, relation_descriptions)
 
-        # Check cache
         if self.cache:
             cached = self.cache.get(self.model, cache_key, temperature=0)
             if cached is not None:
-                return cached
+                return _strip_json_fence(cached)
 
-        # Use 3 diverse few-shot examples for better multi-hop reasoning
-        messages = [
-            {"role": "user", "content": RERANK_EXAMPLE_1_INPUT},
-            {"role": "assistant", "content": RERANK_EXAMPLE_1_OUTPUT},
-            {"role": "user", "content": RERANK_EXAMPLE_2_INPUT},
-            {"role": "assistant", "content": RERANK_EXAMPLE_2_OUTPUT},
-            {"role": "user", "content": RERANK_EXAMPLE_3_INPUT},
-            {"role": "assistant", "content": RERANK_EXAMPLE_3_OUTPUT},
-            {"role": "user", "content": prompt},
-        ]
+        prompt_text = (
+            f"Example 1 — input:\n{RERANK_EXAMPLE_1_INPUT}\n"
+            f"Example 1 — output:\n{RERANK_EXAMPLE_1_OUTPUT}\n\n"
+            f"Example 2 — input:\n{RERANK_EXAMPLE_2_INPUT}\n"
+            f"Example 2 — output:\n{RERANK_EXAMPLE_2_OUTPUT}\n\n"
+            f"Example 3 — input:\n{RERANK_EXAMPLE_3_INPUT}\n"
+            f"Example 3 — output:\n{RERANK_EXAMPLE_3_OUTPUT}\n\n"
+            f"Now answer the same way. Return JSON that conforms to the provided schema.\n"
+            f"{prompt}"
+        )
+        result = _responses_json_call(
+            self.client, self.model, prompt_text, "rerank_result", _RERANK_SCHEMA
+        )
 
-        # Build API call kwargs
-        api_kwargs = {
-            "model": self.model,
-            "messages": messages,
-            "response_format": {"type": "json_object"},
-        }
-
-        # gpt-5 series doesn't support 'temperature' and 'stop' parameters
-        if not self.model.startswith("gpt-5"):
-            api_kwargs["temperature"] = 0
-            api_kwargs["stop"] = ["\n\n"]
-
-        response = self.client.chat.completions.create(**api_kwargs)
-        result = response.choices[0].message.content or "{}"
-
-        # Store in cache
         if self.cache:
             self.cache.set(self.model, cache_key, result, temperature=0)
 
@@ -326,10 +410,7 @@ Answer:"""
         self.use_cache = use_cache if use_cache is not None else self.settings.use_llm_cache
         self.cache = cache or get_llm_cache() if self.use_cache else None
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-    )
+    @_retry_transient
     def generate(self, query: str, passages: List[str]) -> str:
         """
         Generate an answer based on query and context.

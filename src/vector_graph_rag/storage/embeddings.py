@@ -143,30 +143,66 @@ class HuggingFaceEmbedding:
             return embeddings.float().cpu().numpy()
 
 
+# Max tokens per single embedding input. The OpenAI hard ceiling is 8192;
+# we leave 192 tokens of headroom for tokenizer drift between our
+# ``cl100k_base`` estimate and whatever tokenizer the gateway actually uses.
+_OPENAI_EMBED_MAX_TOKENS = 8000
+
+
 class OpenAIEmbedding:
     """
     OpenAI embedding model wrapper.
+
+    Inputs longer than :data:`_OPENAI_EMBED_MAX_TOKENS` are split on token
+    boundaries, embedded piecewise, then merged via token-count-weighted mean
+    and L2-renormalized. This matches OpenAI's cookbook recipe and LangChain's
+    ``check_embedding_ctx_length`` path, and prevents a single oversized
+    relation description (LLM-generated at triplet extraction time) or chunk
+    from aborting an entire ingest run.
     """
 
     def __init__(self, model_name: str, api_key: str, base_url: Optional[str] = None):
-        from openai import OpenAI
-        from tenacity import retry, stop_after_attempt, wait_exponential
+        from openai import (
+            APIConnectionError,
+            APITimeoutError,
+            InternalServerError,
+            OpenAI,
+            RateLimitError,
+        )
+        from tenacity import (
+            retry,
+            retry_if_exception_type,
+            stop_after_attempt,
+            wait_exponential,
+        )
 
         self.model_name = model_name
         self.client = OpenAI(api_key=api_key, base_url=base_url)
 
-        # Wrap the API call with retry logic
+        # Only retry on transient server/network failures so schema/auth/4xx
+        # errors fail fast instead of burning attempts.
         @retry(
-            stop=stop_after_attempt(3),
-            wait=wait_exponential(multiplier=1, min=2, max=10),
+            stop=stop_after_attempt(6),
+            wait=wait_exponential(multiplier=2, min=4, max=60),
+            retry=retry_if_exception_type(
+                (InternalServerError, APIConnectionError, APITimeoutError, RateLimitError)
+            ),
+            reraise=True,
         )
         def _call_api(texts):
             return self.client.embeddings.create(model=self.model_name, input=texts)
 
         self._call_api = _call_api
 
-        # Detect embedding dimension lazily
         self._dimension: Optional[int] = None
+        self._encoder = None  # tiktoken encoder, loaded lazily
+
+    def _get_encoder(self):
+        if self._encoder is None:
+            import tiktoken
+
+            self._encoder = tiktoken.get_encoding("cl100k_base")
+        return self._encoder
 
     def _get_dimension(self) -> int:
         """Get embedding dimension by making a test call."""
@@ -198,12 +234,49 @@ class OpenAIEmbedding:
         if not valid_texts:
             return np.zeros((len(texts), self._get_dimension()))
 
-        response = self._call_api(valid_texts)
+        # Plan segmentation per input: each entry is (segments, per-segment
+        # token counts). Short inputs become a single-segment plan; long
+        # inputs are split into windows of at most ``_OPENAI_EMBED_MAX_TOKENS``.
+        encoder = self._get_encoder()
+        plans: List[tuple] = []
+        flat: List[str] = []
+        for t in valid_texts:
+            token_ids = encoder.encode(t)
+            if len(token_ids) <= _OPENAI_EMBED_MAX_TOKENS:
+                plans.append(([t], [len(token_ids)]))
+                flat.append(t)
+                continue
+            segs: List[str] = []
+            counts: List[int] = []
+            for start in range(0, len(token_ids), _OPENAI_EMBED_MAX_TOKENS):
+                chunk_ids = token_ids[start : start + _OPENAI_EMBED_MAX_TOKENS]
+                segs.append(encoder.decode(chunk_ids))
+                counts.append(len(chunk_ids))
+            plans.append((segs, counts))
+            flat.extend(segs)
+
+        response = self._call_api(flat)
         sorted_data = sorted(response.data, key=lambda x: x.index)
-        valid_embeddings = np.array([item.embedding for item in sorted_data])
+        flat_vecs = np.array([item.embedding for item in sorted_data])
+
+        # Recombine each input's segments via token-count-weighted mean.
+        merged: List[np.ndarray] = []
+        cursor = 0
+        for segs, counts in plans:
+            n = len(segs)
+            window = flat_vecs[cursor : cursor + n]
+            cursor += n
+            if n == 1:
+                merged.append(window[0])
+            else:
+                weights = np.asarray(counts, dtype=float)
+                merged.append((window * weights[:, None]).sum(axis=0) / weights.sum())
+        valid_embeddings = np.vstack(merged)
 
         if normalize:
             norms = np.linalg.norm(valid_embeddings, axis=1, keepdims=True)
+            # Guard against zero-norm rows from degenerate piecewise merges.
+            norms = np.where(norms == 0, 1.0, norms)
             valid_embeddings = valid_embeddings / norms
 
         # Reassemble with zero vectors for empty texts
