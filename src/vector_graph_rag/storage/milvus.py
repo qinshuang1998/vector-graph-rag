@@ -78,8 +78,18 @@ class MilvusStore:
         collection_name: str,
         dimension: Optional[int] = None,
         drop_existing: bool = False,
+        extra_fields: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
-        """Create a single collection with standard schema."""
+        """Create a single collection with standard schema.
+
+        ``extra_fields`` registers additional scalar fields on the schema (and
+        optionally builds a scalar index on each). Each entry is a dict with
+        ``name`` / ``datatype`` (``INT64``/``VARCHAR``/``BOOL``/``FLOAT``/
+        ``DOUBLE``) and optional ``max_length`` (VARCHAR), ``nullable``
+        (default True), ``index_type`` (e.g. ``STL_SORT``, ``INVERTED``).
+        Promotes filter columns out of the dynamic-field JSON blob so they can
+        be indexed for O(log n) range / equality lookups.
+        """
 
         if self.client.has_collection(collection_name):
             if drop_existing:
@@ -109,6 +119,20 @@ class MilvusStore:
             add_index_kwargs["params"] = index_params_config
         index_params.add_index(**add_index_kwargs)
 
+        for f in extra_fields or []:
+            dtype = getattr(DataType, f["datatype"])
+            kwargs: Dict[str, Any] = {
+                "field_name": f["name"],
+                "datatype": dtype,
+                "nullable": f.get("nullable", True),
+            }
+            if dtype == DataType.VARCHAR:
+                kwargs["max_length"] = f.get("max_length", 256)
+            schema.add_field(**kwargs)
+            idx = f.get("index_type")
+            if idx:
+                index_params.add_index(field_name=f["name"], index_type=idx)
+
         self.client.create_collection(
             collection_name=collection_name,
             schema=schema,
@@ -129,6 +153,7 @@ class MilvusStore:
             dimension: Embedding dimension. Auto-detected if not provided.
             drop_existing: Whether to drop existing collections.
         """
+        extra_passage = self.settings.passage_extra_scalar_fields or None
         for collection_name in [
             self.entity_collection,
             self.relation_collection,
@@ -138,6 +163,9 @@ class MilvusStore:
                 collection_name,
                 dimension=dimension,
                 drop_existing=drop_existing,
+                extra_fields=(
+                    extra_passage if collection_name == self.passage_collection else None
+                ),
             )
 
     def drop_collections(self) -> None:
@@ -425,6 +453,8 @@ class MilvusStore:
         self,
         query_embedding: List[float],
         top_k: Optional[int] = None,
+        filter_expr: Optional[str] = None,
+        extra_output_fields: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Search for similar passages (naive RAG).
@@ -432,18 +462,32 @@ class MilvusStore:
         Args:
             query_embedding: Query embedding vector.
             top_k: Number of results to return.
+            filter_expr: Optional Milvus boolean expression (e.g.
+                ``"created_ts >= 1700000000"``). Applied as ``filter`` on
+                ``client.search`` — indexed scalar fields filter server-side.
+            extra_output_fields: Extra fields to return alongside the default
+                ``id, text, entity_ids, relation_ids``. Used by callers that
+                materialised promoted scalar fields (e.g. ``created_ts``).
 
         Returns:
             List of search results with id (str) and text.
         """
         top_k = top_k or self.settings.final_top_k
 
-        results = self.client.search(
-            collection_name=self.passage_collection,
-            data=[query_embedding],
-            limit=top_k,
-            output_fields=["id", "text", "entity_ids", "relation_ids"],
-        )
+        output_fields = ["id", "text", "entity_ids", "relation_ids"]
+        if extra_output_fields:
+            output_fields = output_fields + list(extra_output_fields)
+
+        search_kwargs: Dict[str, Any] = {
+            "collection_name": self.passage_collection,
+            "data": [query_embedding],
+            "limit": top_k,
+            "output_fields": output_fields,
+        }
+        if filter_expr:
+            search_kwargs["filter"] = filter_expr
+
+        results = self.client.search(**search_kwargs)
         return results[0] if results else []
 
     def _get_entities_by_ids(
@@ -512,12 +556,19 @@ class MilvusStore:
     def get_passages_by_ids(
         self,
         passage_ids: List[str],
+        filter_expr: Optional[str] = None,
+        extra_output_fields: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Get passages by their IDs.
 
         Args:
             passage_ids: List of passage IDs (strings).
+            filter_expr: Optional additional boolean expression ANDed onto the
+                id-in filter (e.g. a date range). Lets callers fetch only the
+                subset of the given ids that match a scalar predicate.
+            extra_output_fields: Extra fields to return alongside the default
+                ``id, text, entity_ids, relation_ids``.
 
         Returns:
             List of passage data with id, text, entity_ids, and relation_ids.
@@ -527,10 +578,18 @@ class MilvusStore:
 
         # Format IDs as quoted strings for Milvus filter
         ids_str = ", ".join(f'"{pid}"' for pid in passage_ids)
+        expr = f"id in [{ids_str}]"
+        if filter_expr:
+            expr = f"({expr}) and ({filter_expr})"
+
+        output_fields = ["id", "text", "entity_ids", "relation_ids"]
+        if extra_output_fields:
+            output_fields = output_fields + list(extra_output_fields)
+
         results = self.client.query(
             collection_name=self.passage_collection,
-            filter=f"id in [{ids_str}]",
-            output_fields=["id", "text", "entity_ids", "relation_ids"],
+            filter=expr,
+            output_fields=output_fields,
         )
         return results
 

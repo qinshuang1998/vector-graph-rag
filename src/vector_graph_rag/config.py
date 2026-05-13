@@ -3,7 +3,7 @@ Configuration management for Vector Graph RAG.
 """
 
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import Field
 from pydantic_settings import BaseSettings
@@ -76,6 +76,16 @@ class Settings(BaseSettings):
     )
     passage_collection: str = Field(
         default="vgrag_passages", description="Collection name for passages"
+    )
+
+    # Extra scalar fields registered on the passage collection schema. Each
+    # entry: {"name": str, "datatype": "INT64"|"VARCHAR"|"BOOL"|"FLOAT"|"DOUBLE",
+    # "max_length": int? (VARCHAR only), "nullable": bool? (default True),
+    # "index_type": str? (e.g. "STL_SORT", "INVERTED")}. Enables indexed scalar
+    # filtering at retrieve time without touching the generic graph plumbing.
+    passage_extra_scalar_fields: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Extra scalar fields + optional scalar indexes on the passage collection.",
     )
 
     # Retrieval Settings

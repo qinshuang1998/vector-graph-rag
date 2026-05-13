@@ -4,7 +4,7 @@ Main Vector Graph RAG class with user-friendly API.
 
 import logging
 import uuid
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from vector_graph_rag.config import Settings
 from vector_graph_rag.graph.builder import GraphBuilder
@@ -371,15 +371,25 @@ class VectorGraphRAG:
 
             relation_metadatas.append(metadata)
 
-        # Passage metadata
+        # Passage metadata. Beyond entity/relation adjacency, forward any extra
+        # keys carried on ``Document.metadata`` (e.g. promoted scalar fields
+        # like ``created_ts`` that callers want indexed for retrieval-time
+        # filtering). Builder preserves document order, so positional zip is
+        # safe. Reserved keys consumed elsewhere in the pipeline are dropped.
+        _RESERVED_DOC_META = {"triplets", "section_type"}
+        doc_meta_by_id: Dict[str, Dict[str, Any]] = {
+            d.id: {k: v for k, v in (d.metadata or {}).items() if k not in _RESERVED_DOC_META}
+            for d in documents
+            if d.id
+        }
         passage_metadatas = []
         for pid in self._graph_builder.passage_ids:
-            passage_metadatas.append(
-                {
-                    "entity_ids": self._graph_builder.passage_to_entity_ids.get(pid, []),
-                    "relation_ids": self._graph_builder.passage_to_relation_ids.get(pid, []),
-                }
-            )
+            meta: Dict[str, Any] = {
+                "entity_ids": self._graph_builder.passage_to_entity_ids.get(pid, []),
+                "relation_ids": self._graph_builder.passage_to_relation_ids.get(pid, []),
+            }
+            meta.update(doc_meta_by_id.get(pid, {}))
+            passage_metadatas.append(meta)
 
         # Mode-dependent collection prep:
         # - rebuild: legacy destructive path; the caller is presenting the
