@@ -333,6 +333,7 @@ class TripletExtractor:
         self,
         documents: List[Document],
         show_progress: bool = True,
+        on_progress: Optional[Any] = None,
     ) -> List[Document]:
         """
         Extract triplets from multiple documents.
@@ -341,21 +342,29 @@ class TripletExtractor:
         run on a ``ThreadPoolExecutor``; each task inherits a copy of the caller's
         ``contextvars`` so external contextual state (e.g. cost trackers, stage
         labels) set up by the caller propagates into worker threads.
+
+        ``on_progress(done, total)`` — optional callback invoked from the caller
+        thread (via ``as_completed`` in the parallel path, sequentially in the
+        serial path) after each document finishes. Exceptions raised by the
+        callback propagate; the extractor itself never swallows them.
         """
         workers = max(1, int(getattr(self.settings, "triplet_extraction_workers", 1) or 1))
+        total = len(documents)
 
         def work(doc: Document) -> None:
             triplets = self.extract(doc.page_content)
             doc.metadata["triplets"] = [[t.subject, t.predicate, t.object] for t in triplets]
 
-        if workers == 1 or len(documents) <= 1:
+        if workers == 1 or total <= 1:
             iterator = tqdm(documents, desc="Extracting triplets") if show_progress else documents
-            for doc in iterator:
+            for idx, doc in enumerate(iterator, start=1):
                 work(doc)
+                if on_progress is not None:
+                    on_progress(idx, total)
             return documents
 
-        progress = tqdm(total=len(documents), desc="Extracting triplets") if show_progress else None
-        with ThreadPoolExecutor(max_workers=min(workers, len(documents))) as pool:
+        progress = tqdm(total=total, desc="Extracting triplets") if show_progress else None
+        with ThreadPoolExecutor(max_workers=min(workers, total)) as pool:
             # Fresh Context per task: `Context.run` is not reentrant, so a single shared
             # context object cannot fan out across worker threads. copy_context() here
             # captures the caller's ContextVar snapshot once per document, which is what
@@ -364,10 +373,14 @@ class TripletExtractor:
                 pool.submit(contextvars.copy_context().run, work, d) for d in documents
             ]
             try:
+                done_n = 0
                 for fut in as_completed(futures):
                     fut.result()
+                    done_n += 1
                     if progress is not None:
                         progress.update(1)
+                    if on_progress is not None:
+                        on_progress(done_n, total)
             finally:
                 if progress is not None:
                     progress.close()
