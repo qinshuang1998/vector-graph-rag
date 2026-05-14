@@ -1,17 +1,29 @@
 """
 Milvus vector store for entities, relations, and passages.
 
-Stores adjacency information in metadata:
-- Entity metadata: relation_ids (directly connected relation IDs)
-- Relation metadata: entity_ids (head and tail entity IDs), passage_ids (source passage IDs)
-- Passage metadata: entity_ids, relation_ids (for reference)
+Adjacency model:
+- Entity row: id + vector + text. Relation/passage neighbours live in a
+  separate ``edges`` collection (row per edge, scalar-indexed on src_id/dst_id).
+- Relation row: id + vector + text + (subject, predicate, object, entity_ids).
+  ``entity_ids`` is always 2 elements (head, tail) so stays inline. Source
+  passages live in ``edges``.
+- Passage row: id + vector + text + (entity_ids, relation_ids). Both lists are
+  bounded by the triplet count of a single chunk so they stay inline.
+
+The edge collection is split out because storing variable-length adjacency
+on the from-side row is bounded by Milvus's 64KB per-row dynamic-field cap —
+a popular entity referenced across many passages blows through that quickly.
+One row per edge, scalar INVERTED indexes on src_id and dst_id, paginated via
+``query_iterator`` — unbounded by row size, fast lookups in either direction.
 
 Note: Entity and Relation methods are private (prefixed with _) as they are internal.
 Users should interact with passages through the Graph abstraction layer.
 """
 
+import hashlib
 import logging
 import uuid
+from collections import defaultdict
 from typing import Any, Dict, List, Optional
 
 from pymilvus import DataType, MilvusClient
@@ -22,10 +34,25 @@ from vector_graph_rag.storage.embeddings import EmbeddingModel
 
 logger = logging.getLogger(__name__)
 
+# Dummy vector planted on every edge row — the edge collection has no
+# semantic vector but Milvus collections require at least one vector field.
+# dim=2 (not 1) for broader backend compatibility; values irrelevant since we
+# only query by scalar filter, never by ANN.
+_EDGE_VECTOR_DIM = 2
+_EDGE_VECTOR_PLACEHOLDER: List[float] = [0.0] * _EDGE_VECTOR_DIM
+
 
 def generate_id() -> str:
     """Generate a unique ID using UUID4."""
     return str(uuid.uuid4())
+
+
+def edge_id_for(src_type: str, src_id: str, dst_type: str, dst_id: str) -> str:
+    """Deterministic edge id keyed on the four columns. Same (src, dst) pair
+    across separate ingest calls maps to the same row so append-mode upsert
+    dedups cleanly."""
+    digest = hashlib.md5(f"{src_type}:{src_id}:{dst_type}:{dst_id}".encode("utf-8")).hexdigest()
+    return "edge_" + digest[:16]
 
 
 class MilvusStore:
@@ -72,6 +99,10 @@ class MilvusStore:
         self.entity_collection = f"{prefix}{self.settings.entity_collection}"
         self.relation_collection = f"{prefix}{self.settings.relation_collection}"
         self.passage_collection = f"{prefix}{self.settings.passage_collection}"
+        # Edge table — see module docstring. Suffix mirrors the existing
+        # ``vgrag_<type>`` pattern so :meth:`list_graphs` discovery / external
+        # tooling stays consistent.
+        self.edge_collection = f"{prefix}{self.settings.edge_collection}"
 
     def _create_collection(
         self,
@@ -141,6 +172,53 @@ class MilvusStore:
             consistency_level=self.settings.milvus_consistency_level,
         )
 
+    def _create_edge_collection(self, drop_existing: bool = False) -> None:
+        """Create the edge collection with INVERTED scalar indexes on src_id /
+        dst_id.
+
+        The edge table replaces the inline ``relation_ids``/``passage_ids`` lists
+        that used to ride on entity rows — those lists are O(N_cases) for popular
+        entities and trip Milvus's 64KB dynamic-field cap. One row per directed
+        edge here; scalar lookups are O(log n) on either side.
+
+        The schema carries a dummy 2-D vector because Milvus requires every
+        collection to declare a vector field. We never search by it — every
+        access goes through ``client.query`` on the scalar columns — so a FLAT
+        index over the placeholder is the cheapest legal config.
+        """
+        if self.client.has_collection(self.edge_collection):
+            if drop_existing:
+                self.client.drop_collection(self.edge_collection)
+            else:
+                return
+
+        schema = self.client.create_schema(auto_id=False, enable_dynamic_field=False)
+        schema.add_field(field_name="id", datatype=DataType.VARCHAR, max_length=32, is_primary=True)
+        schema.add_field(
+            field_name="vector", datatype=DataType.FLOAT_VECTOR, dim=_EDGE_VECTOR_DIM
+        )
+        # max_length 96 covers any id we mint (entity/relation ids are 20 chars;
+        # passage ids look like "PCT-12345:comments:0" — well under 96).
+        schema.add_field(field_name="src_id", datatype=DataType.VARCHAR, max_length=96)
+        schema.add_field(field_name="dst_id", datatype=DataType.VARCHAR, max_length=96)
+        schema.add_field(field_name="src_type", datatype=DataType.VARCHAR, max_length=16)
+        schema.add_field(field_name="dst_type", datatype=DataType.VARCHAR, max_length=16)
+
+        index_params = self.client.prepare_index_params()
+        index_params.add_index(field_name="vector", index_type="FLAT", metric_type="L2")
+        # INVERTED on both sides so we can hit the edge table from src OR dst
+        # without a full scan. ``src_type``/``dst_type`` are tiny enums; the
+        # planner uses the id predicate first then filters by type in memory.
+        index_params.add_index(field_name="src_id", index_type="INVERTED")
+        index_params.add_index(field_name="dst_id", index_type="INVERTED")
+
+        self.client.create_collection(
+            collection_name=self.edge_collection,
+            schema=schema,
+            index_params=index_params,
+            consistency_level=self.settings.milvus_consistency_level,
+        )
+
     def create_collections(
         self,
         dimension: Optional[int] = None,
@@ -167,6 +245,7 @@ class MilvusStore:
                     extra_passage if collection_name == self.passage_collection else None
                 ),
             )
+        self._create_edge_collection(drop_existing=drop_existing)
 
     def drop_collections(self) -> None:
         """Drop all collections."""
@@ -174,9 +253,147 @@ class MilvusStore:
             self.entity_collection,
             self.relation_collection,
             self.passage_collection,
+            self.edge_collection,
         ]:
             if self.client.has_collection(collection_name):
                 self.client.drop_collection(collection_name)
+
+    # ==================== Edge collection ====================
+
+    def insert_edges(
+        self,
+        edges: List[Dict[str, str]],
+        *,
+        batch_size: Optional[int] = None,
+        show_progress: bool = False,
+        use_upsert: bool = False,
+    ) -> None:
+        """Bulk-insert (or upsert) edge rows.
+
+        ``edges`` is a list of dicts with keys ``src_type``, ``src_id``,
+        ``dst_type``, ``dst_id``. The row id is derived deterministically from
+        the four columns so append-mode upsert collapses duplicates instead of
+        spawning new rows for the same edge.
+
+        Args:
+            edges: List of edge specs (see above).
+            batch_size: Per-insert batch size. Defaults to ``settings.batch_size``.
+            show_progress: Render a tqdm bar.
+            use_upsert: Use ``client.upsert`` instead of ``client.insert`` —
+                required for append-mode ingest where the same (src, dst) pair
+                may already exist from a prior ingest call.
+        """
+        if not edges:
+            return
+
+        batch_size = batch_size or self.settings.batch_size
+        total_batches = (len(edges) + batch_size - 1) // batch_size
+        iterator: Any = range(0, len(edges), batch_size)
+        if show_progress:
+            verb = "Upserting" if use_upsert else "Inserting"
+            iterator = tqdm(iterator, total=total_batches, desc=f"{verb} to {self.edge_collection}")
+
+        for start_idx in iterator:
+            end_idx = min(start_idx + batch_size, len(edges))
+            batch_data = []
+            for i in range(start_idx, end_idx):
+                e = edges[i]
+                eid = edge_id_for(e["src_type"], e["src_id"], e["dst_type"], e["dst_id"])
+                batch_data.append(
+                    {
+                        "id": eid,
+                        "vector": _EDGE_VECTOR_PLACEHOLDER,
+                        "src_id": e["src_id"],
+                        "dst_id": e["dst_id"],
+                        "src_type": e["src_type"],
+                        "dst_type": e["dst_type"],
+                    }
+                )
+            if use_upsert:
+                self.client.upsert(collection_name=self.edge_collection, data=batch_data)
+            else:
+                self.client.insert(collection_name=self.edge_collection, data=batch_data)
+
+    def _query_edges(self, filter_expr: str, output_fields: List[str]) -> List[Dict[str, Any]]:
+        """Iterate all edge rows matching ``filter_expr``.
+
+        Uses ``query_iterator`` so callers can read past the default ``query``
+        page cap (16384 rows) without manual offset bookkeeping — a hot entity
+        in a large corpus can easily have more relation edges than that.
+        """
+        rows: List[Dict[str, Any]] = []
+        iterator = self.client.query_iterator(
+            collection_name=self.edge_collection,
+            batch_size=4096,
+            filter=filter_expr,
+            output_fields=output_fields,
+        )
+        try:
+            while True:
+                batch = iterator.next()
+                if not batch:
+                    break
+                rows.extend(batch)
+        finally:
+            iterator.close()
+        return rows
+
+    def query_edges_by_src(
+        self,
+        src_ids: List[str],
+        src_type: str,
+        dst_type: str,
+    ) -> Dict[str, List[str]]:
+        """Return ``{src_id: [dst_id, ...]}`` for edges leaving any id in
+        ``src_ids``. Single batched Milvus call regardless of ``len(src_ids)`` —
+        a per-src loop would N+1 the retrieve path.
+
+        Missing src_ids simply do not appear in the result; callers should
+        treat absence as empty.
+        """
+        result: Dict[str, List[str]] = defaultdict(list)
+        if not src_ids:
+            return dict(result)
+        ids_str = ", ".join(f'"{sid}"' for sid in src_ids)
+        filter_expr = (
+            f'src_id in [{ids_str}] and src_type == "{src_type}" and dst_type == "{dst_type}"'
+        )
+        for row in self._query_edges(filter_expr, output_fields=["src_id", "dst_id"]):
+            result[row["src_id"]].append(row["dst_id"])
+        return dict(result)
+
+    def query_edges_by_dst(
+        self,
+        dst_ids: List[str],
+        dst_type: str,
+        src_type: str,
+    ) -> Dict[str, List[str]]:
+        """Reverse of :meth:`query_edges_by_src` — ``{dst_id: [src_id, ...]}``.
+
+        Used by cascade-delete paths that need to know who points at a vertex
+        before tearing it down.
+        """
+        result: Dict[str, List[str]] = defaultdict(list)
+        if not dst_ids:
+            return dict(result)
+        ids_str = ", ".join(f'"{did}"' for did in dst_ids)
+        filter_expr = (
+            f'dst_id in [{ids_str}] and dst_type == "{dst_type}" and src_type == "{src_type}"'
+        )
+        for row in self._query_edges(filter_expr, output_fields=["src_id", "dst_id"]):
+            result[row["dst_id"]].append(row["src_id"])
+        return dict(result)
+
+    def delete_edges_touching(self, vertex_id: str, vertex_type: str) -> None:
+        """Remove every edge incident to ``vertex_id`` (either side). Used by
+        cascade-delete in the Graph CRUD layer when a vertex disappears."""
+        filter_expr = (
+            f'(src_id == "{vertex_id}" and src_type == "{vertex_type}") or '
+            f'(dst_id == "{vertex_id}" and dst_type == "{vertex_type}")'
+        )
+        self.client.delete(collection_name=self.edge_collection, filter=filter_expr)
+
+    # ==================== Vertex collections ====================
 
     def _insert_data(
         self,
@@ -404,11 +621,13 @@ class MilvusStore:
         """
         top_k = top_k or self.settings.entity_top_k
 
+        # ``relation_ids``/``passage_ids`` live in the edge table now — callers
+        # that need adjacency for a hit pull it via :meth:`query_edges_by_src`.
         results = self.client.search(
             collection_name=self.entity_collection,
             data=query_embeddings,
             limit=top_k,
-            output_fields=["id", "text", "relation_ids", "passage_ids"],
+            output_fields=["id", "text"],
         )
         return results
 
@@ -433,6 +652,9 @@ class MilvusStore:
         """
         top_k = top_k or self.settings.relation_top_k
 
+        # ``passage_ids`` is unbounded (a relation can appear in many passages)
+        # so it moved to the edge table. ``entity_ids`` stays inline — head +
+        # tail only, fixed at 2 elements.
         results = self.client.search(
             collection_name=self.relation_collection,
             data=[query_embedding],
@@ -441,7 +663,6 @@ class MilvusStore:
                 "id",
                 "text",
                 "entity_ids",
-                "passage_ids",
                 "subject",
                 "predicate",
                 "object",
@@ -513,7 +734,7 @@ class MilvusStore:
         results = self.client.query(
             collection_name=self.entity_collection,
             filter=f"id in [{ids_str}]",
-            output_fields=["id", "text", "relation_ids", "passage_ids"],
+            output_fields=["id", "text"],
         )
         return results
 
@@ -545,7 +766,6 @@ class MilvusStore:
                 "id",
                 "text",
                 "entity_ids",
-                "passage_ids",
                 "subject",
                 "predicate",
                 "object",
@@ -600,37 +820,23 @@ class MilvusStore:
         entity_id: str,
         text: Optional[str] = None,
         embedding: Optional[List[float]] = None,
-        relation_ids: Optional[List[str]] = None,
-        passage_ids: Optional[List[str]] = None,
     ) -> bool:
         """
-        Update an entity by ID using upsert.
+        Update an entity's name/embedding by ID using upsert.
 
-        This is a private method. Users should use the Graph abstraction layer.
-
-        Args:
-            entity_id: The entity ID to update.
-            text: New text (optional).
-            embedding: New embedding (optional, auto-generated if text changes).
-            relation_ids: New relation IDs (optional).
-            passage_ids: New passage IDs (optional).
-
-        Returns:
-            True if update succeeded, False if entity not found.
+        Adjacency lists used to ride on this row; they live in the edge
+        collection now, so callers maintain ``relation_ids`` / ``passage_ids``
+        via :meth:`insert_edges` and :meth:`delete_edges_touching` instead.
         """
-        # First get the existing entity
         existing = self._get_entities_by_ids([entity_id])
         if not existing:
             return False
 
         entity_data = existing[0]
-
-        # Build update data
-        update_data = {"id": entity_id}
+        update_data: Dict[str, Any] = {"id": entity_id}
 
         if text is not None:
             update_data["text"] = text
-            # Re-compute embedding if text changed
             if embedding is None:
                 embedding = self.embedding_model.embed(text)
         else:
@@ -639,25 +845,10 @@ class MilvusStore:
         if embedding is not None:
             update_data["vector"] = embedding
         else:
-            # Need to fetch the vector - query doesn't return it by default
-            # For now, re-compute from text
+            # query() doesn't return the vector; re-embed from the current text.
             update_data["vector"] = self.embedding_model.embed(update_data["text"])
 
-        if relation_ids is not None:
-            update_data["relation_ids"] = relation_ids
-        elif "relation_ids" in entity_data:
-            update_data["relation_ids"] = entity_data["relation_ids"]
-
-        if passage_ids is not None:
-            update_data["passage_ids"] = passage_ids
-        elif "passage_ids" in entity_data:
-            update_data["passage_ids"] = entity_data["passage_ids"]
-
-        # Upsert the entity
-        self.client.upsert(
-            collection_name=self.entity_collection,
-            data=[update_data],
-        )
+        self.client.upsert(collection_name=self.entity_collection, data=[update_data])
         return True
 
     def _update_relation(
@@ -666,7 +857,6 @@ class MilvusStore:
         text: Optional[str] = None,
         embedding: Optional[List[float]] = None,
         entity_ids: Optional[List[str]] = None,
-        passage_ids: Optional[List[str]] = None,
         subject: Optional[str] = None,
         predicate: Optional[str] = None,
         object_: Optional[str] = None,
@@ -674,29 +864,16 @@ class MilvusStore:
         """
         Update a relation by ID using upsert.
 
-        This is a private method. Users should use the Graph abstraction layer.
-
-        Args:
-            relation_id: The relation ID to update.
-            text: New text (optional).
-            embedding: New embedding (optional, auto-generated if text changes).
-            entity_ids: New entity IDs (optional).
-            passage_ids: New passage IDs (optional).
-            subject: New subject (optional).
-            predicate: New predicate (optional).
-            object_: New object (optional).
-
-        Returns:
-            True if update succeeded, False if relation not found.
+        ``passage_ids`` is no longer a column — relation→passage adjacency
+        lives in the edge collection. ``entity_ids`` (head + tail, always 2
+        elements) stays inline.
         """
         existing = self._get_relations_by_ids([relation_id])
         if not existing:
             return False
 
         relation_data = existing[0]
-
-        # Build update data
-        update_data = {"id": relation_id}
+        update_data: Dict[str, Any] = {"id": relation_id}
 
         if text is not None:
             update_data["text"] = text
@@ -715,30 +892,17 @@ class MilvusStore:
         elif "entity_ids" in relation_data:
             update_data["entity_ids"] = relation_data["entity_ids"]
 
-        if passage_ids is not None:
-            update_data["passage_ids"] = passage_ids
-        elif "passage_ids" in relation_data:
-            update_data["passage_ids"] = relation_data["passage_ids"]
+        for field_name, new_value in (
+            ("subject", subject),
+            ("predicate", predicate),
+            ("object", object_),
+        ):
+            if new_value is not None:
+                update_data[field_name] = new_value
+            elif field_name in relation_data:
+                update_data[field_name] = relation_data[field_name]
 
-        if subject is not None:
-            update_data["subject"] = subject
-        elif "subject" in relation_data:
-            update_data["subject"] = relation_data["subject"]
-
-        if predicate is not None:
-            update_data["predicate"] = predicate
-        elif "predicate" in relation_data:
-            update_data["predicate"] = relation_data["predicate"]
-
-        if object_ is not None:
-            update_data["object"] = object_
-        elif "object" in relation_data:
-            update_data["object"] = relation_data["object"]
-
-        self.client.upsert(
-            collection_name=self.relation_collection,
-            data=[update_data],
-        )
+        self.client.upsert(collection_name=self.relation_collection, data=[update_data])
         return True
 
     def update_passage(

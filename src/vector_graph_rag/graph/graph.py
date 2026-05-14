@@ -9,6 +9,13 @@ Design principles:
 - Entity and Relation CRUD methods are private (prefixed with _)
 - Users mainly interact through Passage interface
 - Internal operations automatically handle Entity/Relation creation and linking
+
+Adjacency note: ``entity↔relation``, ``entity↔passage``, and
+``relation↔passage`` links are stored in the edge collection (see
+:mod:`vector_graph_rag.storage.milvus`). The methods here translate adjacency
+mutations into edge upserts and adjacency reads into batched edge queries —
+the inline ``relation_ids``/``passage_ids`` lists that used to ride on vertex
+rows are gone.
 """
 
 from typing import Any, Dict, List, Optional
@@ -19,6 +26,16 @@ from vector_graph_rag.llm.extractor import processing_phrases
 from vector_graph_rag.models import Entity, Passage, Relation, Triplet
 from vector_graph_rag.storage.embeddings import EmbeddingModel
 from vector_graph_rag.storage.milvus import MilvusStore, generate_id
+
+
+def _edges_from(
+    src_type: str, src_id: str, dst_type: str, dst_ids: List[str]
+) -> List[Dict[str, str]]:
+    """Build a list of edge specs all sharing the same src and dst_type."""
+    return [
+        {"src_type": src_type, "src_id": src_id, "dst_type": dst_type, "dst_id": did}
+        for did in dst_ids
+    ]
 
 
 class Graph:
@@ -120,52 +137,30 @@ class Graph:
         """
         normalized_name = self._normalize_entity_name(name)
 
-        # Check if entity already exists
         if normalized_name in self._entity_name_to_id:
             existing_id = self._entity_name_to_id[normalized_name]
-            # Update relations and passages if provided
-            if relation_ids or passage_ids:
-                existing = self._store._get_entities_by_ids([existing_id])
-                if existing:
-                    current = existing[0]
-                    new_relation_ids = list(
-                        set(current.get("relation_ids", []) + (relation_ids or []))
-                    )
-                    new_passage_ids = list(
-                        set(current.get("passage_ids", []) + (passage_ids or []))
-                    )
-                    self._store._update_entity(
-                        existing_id,
-                        relation_ids=new_relation_ids,
-                        passage_ids=new_passage_ids,
-                    )
-            return existing_id
+        else:
+            existing_id = id or generate_id()
+            embedding = self._embedding_model.embed(normalized_name)
+            self._store._insert_entities(
+                [normalized_name],
+                ids=[existing_id],
+                embeddings=[embedding],
+                metadatas=None,
+            )
+            self._entity_name_to_id[normalized_name] = existing_id
 
-        # Generate ID if not provided
-        entity_id = id or generate_id()
-
-        # Generate embedding
-        embedding = self._embedding_model.embed(normalized_name)
-
-        # Build metadata
-        metadata = {}
+        # Adjacency goes to the edge table. Upsert with deterministic ids so
+        # re-linking the same (entity, relation) pair is idempotent.
+        new_edges: List[Dict[str, str]] = []
         if relation_ids:
-            metadata["relation_ids"] = relation_ids
+            new_edges.extend(_edges_from("entity", existing_id, "relation", relation_ids))
         if passage_ids:
-            metadata["passage_ids"] = passage_ids
+            new_edges.extend(_edges_from("entity", existing_id, "passage", passage_ids))
+        if new_edges:
+            self._store.insert_edges(new_edges, use_upsert=True)
 
-        # Insert into Milvus
-        self._store._insert_entities(
-            [normalized_name],
-            ids=[entity_id],
-            embeddings=[embedding],
-            metadatas=[metadata] if metadata else None,
-        )
-
-        # Update internal mapping
-        self._entity_name_to_id[normalized_name] = entity_id
-
-        return entity_id
+        return existing_id
 
     def _create_entities(
         self,
@@ -222,52 +217,75 @@ class Graph:
         """
         Update an entity.
 
-        Args:
-            entity_id: Entity ID to update.
-            name: New name (optional).
-            relation_ids: New relation IDs (optional).
-            passage_ids: New passage IDs (optional).
-
-        Returns:
-            True if update succeeded, False if entity not found.
+        ``name`` rewrites the vertex text. ``relation_ids`` / ``passage_ids``,
+        when given, **replace** the entity's adjacency on each side — the
+        current edge rows for that side are dropped and the new set is
+        inserted. Pass ``None`` to leave a side untouched.
         """
-        return self._store._update_entity(
+        ok = self._store._update_entity(
             entity_id,
             text=self._normalize_entity_name(name) if name else None,
-            relation_ids=relation_ids,
-            passage_ids=passage_ids,
         )
+        if not ok:
+            return False
+        if relation_ids is not None:
+            self._replace_adjacency_from("entity", entity_id, "relation", relation_ids)
+        if passage_ids is not None:
+            self._replace_adjacency_from("entity", entity_id, "passage", passage_ids)
+        return True
+
+    def _replace_adjacency_from(
+        self, src_type: str, src_id: str, dst_type: str, new_dst_ids: List[str]
+    ) -> None:
+        """Replace the set of (src, *) edges of a given dst_type. Drops every
+        existing outgoing edge of that (src_type, dst_type) and re-inserts the
+        new set. Used by ``_update_*`` to honour a caller's full-replacement
+        semantics."""
+        # Drop existing outgoing edges of the requested dst_type.
+        self._store.client.delete(
+            collection_name=self._store.edge_collection,
+            filter=(
+                f'src_id == "{src_id}" and src_type == "{src_type}" '
+                f'and dst_type == "{dst_type}"'
+            ),
+        )
+        if new_dst_ids:
+            self._store.insert_edges(
+                _edges_from(src_type, src_id, dst_type, new_dst_ids), use_upsert=True
+            )
 
     def _delete_entity(self, entity_id: str) -> bool:
         """
         Delete an entity with cascade updates.
 
-        Updates related relations and passages to remove references to this entity.
-
-        Args:
-            entity_id: Entity ID to delete.
-
-        Returns:
-            True if deletion succeeded, False if entity not found.
+        Removes the entity vertex, every edge incident to it, and rewrites
+        the inline ``entity_ids`` lists on relation/passage rows that
+        referenced it.
         """
-        # Get entity data for cascade updates
         entities = self._store._get_entities_by_ids([entity_id])
         if not entities:
             return False
 
         entity_data = entities[0]
-        relation_ids = entity_data.get("relation_ids", [])
-        passage_ids = entity_data.get("passage_ids", [])
 
-        # Update related relations (remove this entity from entity_ids)
+        # Resolve incident relations and passages via the edge table.
+        rel_adj = self._store.query_edges_by_src(
+            [entity_id], src_type="entity", dst_type="relation"
+        )
+        pass_adj = self._store.query_edges_by_src(
+            [entity_id], src_type="entity", dst_type="passage"
+        )
+        relation_ids = rel_adj.get(entity_id, [])
+        passage_ids = pass_adj.get(entity_id, [])
+
+        # Inline ``entity_ids`` lives on relation/passage rows (bounded:
+        # 2 / triplets-per-chunk). Rewrite each to drop this entity.
         for rid in relation_ids:
             relations = self._store._get_relations_by_ids([rid])
             if relations:
                 rel_data = relations[0]
                 new_entity_ids = [eid for eid in rel_data.get("entity_ids", []) if eid != entity_id]
                 self._store._update_relation(rid, entity_ids=new_entity_ids)
-
-        # Update related passages (remove this entity from entity_ids)
         for pid in passage_ids:
             passages = self._store.get_passages_by_ids([pid])
             if passages:
@@ -275,10 +293,9 @@ class Graph:
                 new_entity_ids = [eid for eid in p_data.get("entity_ids", []) if eid != entity_id]
                 self._store.update_passage(pid, entity_ids=new_entity_ids)
 
-        # Delete the entity
+        self._store.delete_edges_touching(entity_id, "entity")
         result = self._store._delete_entity(entity_id)
 
-        # Update internal mapping
         entity_name = entity_data.get("text", "")
         if entity_name in self._entity_name_to_id:
             del self._entity_name_to_id[entity_name]
@@ -308,28 +325,20 @@ class Graph:
         Returns:
             Relation ID (provided or generated).
         """
-        # Normalize and build relation text
         norm_subject = self._normalize_entity_name(subject)
         norm_predicate = processing_phrases(predicate)
         norm_object = self._normalize_entity_name(object_)
         relation_text = f"{norm_subject} {norm_predicate} {norm_object}"
 
-        # Check if relation already exists
         if relation_text in self._relation_text_to_id:
-            existing_id = self._relation_text_to_id[relation_text]
-            # Update passage_ids if provided
-            if passage_ids:
-                existing = self._store._get_relations_by_ids([existing_id])
-                if existing:
-                    current = existing[0]
-                    new_passage_ids = list(set(current.get("passage_ids", []) + passage_ids))
-                    self._store._update_relation(existing_id, passage_ids=new_passage_ids)
-            return existing_id
+            relation_id = self._relation_text_to_id[relation_text]
+            new_relation = False
+        else:
+            relation_id = id or generate_id()
+            new_relation = True
 
-        # Generate ID if not provided
-        relation_id = id or generate_id()
-
-        # Create entities (if not exist) and get their IDs
+        # Create / link entities. Pass ``relation_ids=[relation_id]`` so
+        # _create_entity writes the entity→relation edge for us.
         subject_id = self._create_entity(
             subject, relation_ids=[relation_id], passage_ids=passage_ids
         )
@@ -337,29 +346,27 @@ class Graph:
             object_, relation_ids=[relation_id], passage_ids=passage_ids
         )
 
-        # Generate embedding
-        embedding = self._embedding_model.embed(relation_text)
+        if new_relation:
+            embedding = self._embedding_model.embed(relation_text)
+            metadata = {
+                "entity_ids": [subject_id, object_id],
+                "subject": norm_subject,
+                "predicate": norm_predicate,
+                "object": norm_object,
+            }
+            self._store._insert_relations(
+                [relation_text],
+                ids=[relation_id],
+                embeddings=[embedding],
+                metadatas=[metadata],
+            )
+            self._relation_text_to_id[relation_text] = relation_id
 
-        # Build metadata
-        metadata = {
-            "entity_ids": [subject_id, object_id],
-            "subject": norm_subject,
-            "predicate": norm_predicate,
-            "object": norm_object,
-        }
+        # Relation→passage edges, idempotent across re-links.
         if passage_ids:
-            metadata["passage_ids"] = passage_ids
-
-        # Insert into Milvus
-        self._store._insert_relations(
-            [relation_text],
-            ids=[relation_id],
-            embeddings=[embedding],
-            metadatas=[metadata],
-        )
-
-        # Update internal mapping
-        self._relation_text_to_id[relation_text] = relation_id
+            self._store.insert_edges(
+                _edges_from("relation", relation_id, "passage", passage_ids), use_upsert=True
+            )
 
         return relation_id
 
@@ -383,11 +390,15 @@ class Graph:
             predicate=data.get("predicate", ""),
             object=data.get("object", ""),
         )
+        # Source passages live in the edge table.
+        passage_adj = self._store.query_edges_by_src(
+            [relation_id], src_type="relation", dst_type="passage"
+        )
         return Relation(
             id=data["id"],
             text=data["text"],
             triplet=triplet,
-            source_passage_ids=data.get("passage_ids", []),
+            source_passage_ids=passage_adj.get(relation_id, []),
         )
 
     def _update_relation(
@@ -430,47 +441,37 @@ class Graph:
             new_object = self._normalize_entity_name(object_) if object_ else data.get("object", "")
             new_text = f"{new_subject} {new_predicate} {new_object}"
 
-        return self._store._update_relation(
+        ok = self._store._update_relation(
             relation_id,
             text=new_text,
-            passage_ids=passage_ids,
             subject=self._normalize_entity_name(subject) if subject else None,
             predicate=processing_phrases(predicate) if predicate else None,
             object_=self._normalize_entity_name(object_) if object_ else None,
         )
+        if not ok:
+            return False
+        if passage_ids is not None:
+            self._replace_adjacency_from("relation", relation_id, "passage", passage_ids)
+        return True
 
     def _delete_relation(self, relation_id: str) -> bool:
         """
         Delete a relation with cascade updates.
 
-        Updates related entities and passages to remove references to this relation.
-
-        Args:
-            relation_id: Relation ID to delete.
-
-        Returns:
-            True if deletion succeeded, False if relation not found.
+        Removes the relation vertex, every edge touching it, and rewrites the
+        inline ``relation_ids`` list on any passage row that referenced it.
+        Entity rows carry no inline adjacency so nothing to rewrite there.
         """
-        # Get relation data for cascade updates
         relations = self._store._get_relations_by_ids([relation_id])
         if not relations:
             return False
 
         relation_data = relations[0]
-        entity_ids = relation_data.get("entity_ids", [])
-        passage_ids = relation_data.get("passage_ids", [])
+        passage_adj = self._store.query_edges_by_src(
+            [relation_id], src_type="relation", dst_type="passage"
+        )
+        passage_ids = passage_adj.get(relation_id, [])
 
-        # Update related entities (remove this relation from relation_ids)
-        for eid in entity_ids:
-            entities = self._store._get_entities_by_ids([eid])
-            if entities:
-                e_data = entities[0]
-                new_relation_ids = [
-                    rid for rid in e_data.get("relation_ids", []) if rid != relation_id
-                ]
-                self._store._update_entity(eid, relation_ids=new_relation_ids)
-
-        # Update related passages (remove this relation from relation_ids)
         for pid in passage_ids:
             passages = self._store.get_passages_by_ids([pid])
             if passages:
@@ -480,10 +481,9 @@ class Graph:
                 ]
                 self._store.update_passage(pid, relation_ids=new_relation_ids)
 
-        # Delete the relation
+        self._store.delete_edges_touching(relation_id, "relation")
         result = self._store._delete_relation(relation_id)
 
-        # Update internal mapping
         relation_text = relation_data.get("text", "")
         if relation_text in self._relation_text_to_id:
             del self._relation_text_to_id[relation_text]
@@ -554,14 +554,16 @@ class Graph:
                 if object_id and object_id not in entity_ids:
                     entity_ids.append(object_id)
 
-        # Build metadata
+        # Inline ``entity_ids``/``relation_ids`` stays on the passage row —
+        # it's bounded by the triplet count of a single chunk, so it won't
+        # blow the dynamic-field cap. Edges from entity/relation onto this
+        # passage are already written by _create_relation → _create_entity.
         metadata = {}
         if entity_ids:
             metadata["entity_ids"] = entity_ids
         if relation_ids:
             metadata["relation_ids"] = relation_ids
 
-        # Insert passage
         self._store.insert_passages(
             [text],
             ids=[passage_id],
@@ -655,44 +657,15 @@ class Graph:
         """
         Delete a passage with cascade updates.
 
-        Updates related entities and relations to remove references to this passage.
-
-        Args:
-            passage_id: Passage ID to delete.
-
-        Returns:
-            True if deletion succeeded, False if passage not found.
+        Drops every edge pointing at this passage from the edge collection,
+        then removes the passage vertex. Entity/relation rows carry no inline
+        passage adjacency anymore so nothing else needs rewriting.
         """
-        # Get passage data for cascade updates
         passages = self._store.get_passages_by_ids([passage_id])
         if not passages:
             return False
 
-        passage_data = passages[0]
-        entity_ids = passage_data.get("entity_ids", [])
-        relation_ids = passage_data.get("relation_ids", [])
-
-        # Update related entities (remove this passage from passage_ids)
-        for eid in entity_ids:
-            entities = self._store._get_entities_by_ids([eid])
-            if entities:
-                e_data = entities[0]
-                new_passage_ids = [
-                    pid for pid in e_data.get("passage_ids", []) if pid != passage_id
-                ]
-                self._store._update_entity(eid, passage_ids=new_passage_ids)
-
-        # Update related relations (remove this passage from passage_ids)
-        for rid in relation_ids:
-            relations = self._store._get_relations_by_ids([rid])
-            if relations:
-                r_data = relations[0]
-                new_passage_ids = [
-                    pid for pid in r_data.get("passage_ids", []) if pid != passage_id
-                ]
-                self._store._update_relation(rid, passage_ids=new_passage_ids)
-
-        # Delete the passage
+        self._store.delete_edges_touching(passage_id, "passage")
         return self._store.delete_passage(passage_id)
 
     # ==================== Public: Entity and Relation Read ====================
@@ -713,12 +686,21 @@ class Graph:
 
         data = results[0]
 
+        # Adjacency lives in the edge table now; pull both sides in two
+        # batched calls and attach onto the public dataclass shape.
+        rel_adj = self._store.query_edges_by_src(
+            [entity_id], src_type="entity", dst_type="relation"
+        )
+        pass_adj = self._store.query_edges_by_src(
+            [entity_id], src_type="entity", dst_type="passage"
+        )
+
         class EntityData:
             def __init__(self, d):
                 self.id = d["id"]
                 self.name = d["text"]
-                self.relation_ids = d.get("relation_ids", [])
-                self.passage_ids = d.get("passage_ids", [])
+                self.relation_ids = rel_adj.get(entity_id, [])
+                self.passage_ids = pass_adj.get(entity_id, [])
 
         return EntityData(data)
 
@@ -733,17 +715,23 @@ class Graph:
         Returns:
             List of relation-like objects.
         """
-        # First get the entity to find its relation_ids
         entity = self._store._get_entities_by_ids([entity_id])
         if not entity:
             return []
 
-        relation_ids = entity[0].get("relation_ids", [])[:limit]
+        # Walk the entity→relation edges to find connected relations.
+        rel_adj = self._store.query_edges_by_src(
+            [entity_id], src_type="entity", dst_type="relation"
+        )
+        relation_ids = rel_adj.get(entity_id, [])[:limit]
         if not relation_ids:
             return []
 
-        # Get relation details
         relations_data = self._store._get_relations_by_ids(relation_ids)
+        # Resolve each relation's source-passage adjacency in one batched call.
+        passage_adj = self._store.query_edges_by_src(
+            relation_ids, src_type="relation", dst_type="passage"
+        )
 
         class RelationData:
             def __init__(self, d):
@@ -753,7 +741,7 @@ class Graph:
                 self.predicate = d.get("predicate", "")
                 self.object = d.get("object", "")
                 self.entity_ids = d.get("entity_ids", [])
-                self.passage_ids = d.get("passage_ids", [])
+                self.passage_ids = passage_adj.get(d["id"], [])
 
         return [RelationData(r) for r in relations_data]
 

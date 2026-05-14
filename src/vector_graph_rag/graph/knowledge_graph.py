@@ -361,7 +361,13 @@ class SubGraph:
     # ==================== Fetch from Milvus ====================
 
     def _fetch_entities(self, entity_ids: List[str]) -> None:
-        """Fetch entities from Milvus and cache them."""
+        """Fetch entities from Milvus and cache them.
+
+        Pulls vertex rows (id/text) in one ``query`` call, then one batched
+        edge-table call per direction (entity→relation, entity→passage) to
+        attach adjacency. Three Milvus round-trips for the whole batch, not
+        ``3 * len(entity_ids)``.
+        """
         if not entity_ids:
             return
 
@@ -369,26 +375,36 @@ class SubGraph:
         if not ids_to_fetch:
             return
 
-        # Format IDs as quoted strings for Milvus filter
         ids_str = ", ".join(f'"{eid}"' for eid in ids_to_fetch)
         filter_expr = f"id in [{ids_str}]"
         results = self._store.client.query(
             collection_name=self._store.entity_collection,
             filter=filter_expr,
-            output_fields=["id", "text", "relation_ids", "passage_ids"],
+            output_fields=["id", "text"],
+        )
+
+        relation_adj = self._store.query_edges_by_src(
+            ids_to_fetch, src_type="entity", dst_type="relation"
+        )
+        passage_adj = self._store.query_edges_by_src(
+            ids_to_fetch, src_type="entity", dst_type="passage"
         )
 
         for r in results:
             entity = GraphEntity(
                 id=r["id"],
                 name=r["text"],
-                relation_ids=r.get("relation_ids", []),
-                passage_ids=r.get("passage_ids", []),
+                relation_ids=relation_adj.get(r["id"], []),
+                passage_ids=passage_adj.get(r["id"], []),
             )
             self._entities[entity.id] = entity
 
     def _fetch_relations(self, relation_ids: List[str]) -> None:
-        """Fetch relations from Milvus and cache them."""
+        """Fetch relations from Milvus and cache them.
+
+        Vertex row carries ``entity_ids`` (head + tail, 2 elements) inline.
+        ``passage_ids`` is pulled from the edge table in one batched call.
+        """
         if not relation_ids:
             return
 
@@ -396,7 +412,6 @@ class SubGraph:
         if not ids_to_fetch:
             return
 
-        # Format IDs as quoted strings for Milvus filter
         ids_str = ", ".join(f'"{rid}"' for rid in ids_to_fetch)
         filter_expr = f"id in [{ids_str}]"
         results = self._store.client.query(
@@ -406,11 +421,14 @@ class SubGraph:
                 "id",
                 "text",
                 "entity_ids",
-                "passage_ids",
                 "subject",
                 "predicate",
                 "object",
             ],
+        )
+
+        passage_adj = self._store.query_edges_by_src(
+            ids_to_fetch, src_type="relation", dst_type="passage"
         )
 
         for r in results:
@@ -434,7 +452,7 @@ class SubGraph:
                 predicate=predicate,
                 object=obj,
                 entity_ids=r.get("entity_ids", []),
-                passage_ids=r.get("passage_ids", []),
+                passage_ids=passage_adj.get(r["id"], []),
             )
             self._relations[relation.id] = relation
 

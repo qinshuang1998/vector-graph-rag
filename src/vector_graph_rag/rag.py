@@ -181,22 +181,20 @@ class VectorGraphRAG:
         """
         Get passages associated with given relations.
 
-        Args:
-            relation_ids: List of relation IDs (strings).
-
-        Returns:
-            Tuple of (passage_ids, passage_texts).
+        Reads the edge table (one batched query) instead of inline
+        ``passage_ids`` on relation rows. Order of ``relation_ids`` is
+        preserved so the rerank ranking carries through to the passage list.
         """
         if not relation_ids:
             return [], []
 
-        # Query Milvus for relation data (using private method)
-        relation_data = self._store._get_relations_by_ids(relation_ids)
-
+        adjacency = self._store.query_edges_by_src(
+            relation_ids, src_type="relation", dst_type="passage"
+        )
         passage_ids: List[str] = []
         seen_ids: set = set()
-        for rel in relation_data:
-            for pid in rel.get("passage_ids", []):
+        for rid in relation_ids:
+            for pid in adjacency.get(rid, []):
                 if pid not in seen_ids:
                     seen_ids.add(pid)
                     passage_ids.append(pid)
@@ -341,29 +339,23 @@ class VectorGraphRAG:
             else []
         )
 
-        # Build metadata for adjacency information
-        # Entity metadata: relation_ids (directly connected relations), passage_ids
-        entity_metadatas = []
-        for eid in self._graph_builder.entity_ids:
-            entity_metadatas.append(
-                {
-                    "relation_ids": self._graph_builder.entity_to_relation_ids.get(eid, []),
-                    "passage_ids": self._graph_builder.entity_to_passage_ids.get(eid, []),
-                }
-            )
+        # Entity rows now carry no adjacency at all — every relation_ids /
+        # passage_ids link is stored as a row in the edge collection. Pass
+        # ``None`` so :meth:`_insert_data` skips the per-row metadata update
+        # path entirely.
+        entity_metadatas: Optional[List[Dict[str, Any]]] = None
 
-        # Relation metadata: entity_ids (head and tail), passage_ids, triplet fields
+        # Relation metadata keeps the structured triplet + the 2-element
+        # ``entity_ids`` (head/tail) inline because it never grows past two.
+        # ``passage_ids`` moved to the edge table.
         relation_metadatas = []
         for rid in self._graph_builder.relation_ids:
             triplet = self._graph_builder.relation_id_to_triplet.get(rid)
             entity_ids = self._graph_builder.relation_to_entity_ids.get(rid, [])
-            passage_ids = self._graph_builder.relation_to_passage_ids.get(rid, [])
 
-            metadata = {
+            metadata: Dict[str, Any] = {
                 "entity_ids": entity_ids,
-                "passage_ids": passage_ids,
             }
-            # Add structured triplet fields
             if triplet:
                 metadata["subject"] = triplet.subject
                 metadata["predicate"] = triplet.predicate
@@ -394,24 +386,16 @@ class VectorGraphRAG:
         # Mode-dependent collection prep:
         # - rebuild: legacy destructive path; the caller is presenting the
         #   complete corpus, so we drop + recreate.
-        # - append: keep existing rows. We still call create_collections with
-        #   drop_existing=False so it's a no-op if collections already exist
-        #   and a fresh create if this is the first ingest.
+        # - append: keep existing rows. Adjacency dedup is handled
+        #   automatically by the edge table — every edge row has a
+        #   deterministic id derived from (src_type, src_id, dst_type, dst_id),
+        #   so upserting a repeat edge collapses onto the same row instead of
+        #   creating a duplicate.
         if mode == "rebuild":
             self._store.drop_collections()
             self._store.create_collections(drop_existing=True)
         elif mode == "append":
             self._store.create_collections(drop_existing=False)
-            # Union new entity/relation adjacency lists with whatever already
-            # lives in Milvus under the same id. Without this, upserting a
-            # repeat entity would clobber its prior relation_ids/passage_ids
-            # and break graph traversal for older cases.
-            self._merge_entity_adjacency_with_existing(
-                self._graph_builder.entity_ids, entity_metadatas
-            )
-            self._merge_relation_adjacency_with_existing(
-                self._graph_builder.relation_ids, relation_metadatas
-            )
         else:
             raise ValueError(f"unknown mode={mode!r}; expected 'rebuild' or 'append'")
 
@@ -446,74 +430,33 @@ class VectorGraphRAG:
             use_upsert=use_upsert,
         )
 
+        # Edge table — the three logical adjacency relations that used to ride
+        # as inline lists on vertex rows. Deterministic edge ids + upsert in
+        # append mode means re-ingesting the same case is idempotent at the
+        # edge-row level too.
+        edges: List[Dict[str, str]] = []
+        for eid, rids in self._graph_builder.entity_to_relation_ids.items():
+            for rid in rids:
+                edges.append(
+                    {"src_type": "entity", "src_id": eid, "dst_type": "relation", "dst_id": rid}
+                )
+        for eid, pids in self._graph_builder.entity_to_passage_ids.items():
+            for pid in pids:
+                edges.append(
+                    {"src_type": "entity", "src_id": eid, "dst_type": "passage", "dst_id": pid}
+                )
+        for rid, pids in self._graph_builder.relation_to_passage_ids.items():
+            for pid in pids:
+                edges.append(
+                    {"src_type": "relation", "src_id": rid, "dst_type": "passage", "dst_id": pid}
+                )
+        if edges:
+            self._store.insert_edges(edges, show_progress=show_progress, use_upsert=use_upsert)
+
         # Reset retriever to pick up new knowledge graph
         self._retriever = None
 
         return self._extraction_result
-
-    @staticmethod
-    def _union_preserve_order(existing: List[str], new: List[str]) -> List[str]:
-        """Union of two id lists preserving the order of ``existing`` first, then
-        appending ids from ``new`` that aren't already present."""
-        seen = set(existing)
-        merged = list(existing)
-        for x in new:
-            if x not in seen:
-                merged.append(x)
-                seen.add(x)
-        return merged
-
-    def _merge_entity_adjacency_with_existing(
-        self, ids: List[str], metadatas: List[dict]
-    ) -> None:
-        """Append-mode prep: for each entity id already in Milvus, union its
-        stored ``relation_ids``/``passage_ids`` into the new metadata dict so the
-        upcoming upsert doesn't lose prior adjacency. Mutates ``metadatas`` in
-        place."""
-        if not ids:
-            return
-        existing = self._store._get_entities_by_ids(ids)
-        if not existing:
-            return
-        by_id = {row["id"]: row for row in existing}
-        for entity_id, meta in zip(ids, metadatas):
-            prev = by_id.get(entity_id)
-            if not prev:
-                continue
-            meta["relation_ids"] = self._union_preserve_order(
-                list(prev.get("relation_ids") or []),
-                list(meta.get("relation_ids") or []),
-            )
-            meta["passage_ids"] = self._union_preserve_order(
-                list(prev.get("passage_ids") or []),
-                list(meta.get("passage_ids") or []),
-            )
-
-    def _merge_relation_adjacency_with_existing(
-        self, ids: List[str], metadatas: List[dict]
-    ) -> None:
-        """Append-mode prep: for each relation id already in Milvus, union its
-        stored ``entity_ids``/``passage_ids`` into the new metadata dict. Mutates
-        ``metadatas`` in place. ``subject``/``predicate``/``object`` are
-        deterministic from the relation text, so we keep the new values."""
-        if not ids:
-            return
-        existing = self._store._get_relations_by_ids(ids)
-        if not existing:
-            return
-        by_id = {row["id"]: row for row in existing}
-        for relation_id, meta in zip(ids, metadatas):
-            prev = by_id.get(relation_id)
-            if not prev:
-                continue
-            meta["entity_ids"] = self._union_preserve_order(
-                list(prev.get("entity_ids") or []),
-                list(meta.get("entity_ids") or []),
-            )
-            meta["passage_ids"] = self._union_preserve_order(
-                list(prev.get("passage_ids") or []),
-                list(meta.get("passage_ids") or []),
-            )
 
     def add_documents_with_triplets(
         self,

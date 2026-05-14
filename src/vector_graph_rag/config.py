@@ -77,6 +77,13 @@ class Settings(BaseSettings):
     passage_collection: str = Field(
         default="vgrag_passages", description="Collection name for passages"
     )
+    edge_collection: str = Field(
+        default="vgrag_edges",
+        description=(
+            "Collection name for the graph edge table — one row per "
+            "(src_id, dst_id) pair with INVERTED scalar indexes on both sides."
+        ),
+    )
 
     # Extra scalar fields registered on the passage collection schema. Each
     # entry: {"name": str, "datatype": "INT64"|"VARCHAR"|"BOOL"|"FLOAT"|"DOUBLE",
