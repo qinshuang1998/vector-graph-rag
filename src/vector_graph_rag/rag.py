@@ -4,7 +4,7 @@ Main Vector Graph RAG class with user-friendly API.
 
 import logging
 import uuid
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional
 
 from vector_graph_rag.config import Settings
 from vector_graph_rag.graph.builder import GraphBuilder
@@ -264,6 +264,7 @@ class VectorGraphRAG:
         extract_triplets: bool = True,
         show_progress: bool = True,
         mode: Literal["rebuild", "append"] = "rebuild",
+        on_progress: Optional[Callable[[str, int, int], None]] = None,
     ) -> ExtractionResult:
         """
         Add Document objects to the knowledge base.
@@ -306,8 +307,11 @@ class VectorGraphRAG:
 
         # Extract triplets if needed
         if extract_triplets:
+            triplet_cb = (
+                (lambda d, t: on_progress("triplets", d, t)) if on_progress is not None else None
+            )
             documents = self._triplet_extractor.extract_from_documents(
-                documents, show_progress=show_progress
+                documents, show_progress=show_progress, on_progress=triplet_cb
             )
 
         # Build ExtractionResult
@@ -321,23 +325,49 @@ class VectorGraphRAG:
         relation_texts = self._graph_builder.get_relation_texts()
         passage_texts = self._graph_builder.get_passage_texts()
 
+        # Pooled progress across all three embed_batch calls so the caller sees
+        # a single monotonic ``done/total`` for the whole embedding phase.
+        embed_total = len(entity_texts) + len(relation_texts) + len(passage_texts)
+        embed_done = 0
+        embed_cb: Optional[Callable[[int, int], None]] = None
+        if on_progress is not None and embed_total > 0:
+            on_progress("embedding", 0, embed_total)
+
+            def _embed_cb(done: int, _total: int) -> None:
+                # done is the per-call progress; we add it to embed_done
+                # which is bumped after each call returns.
+                on_progress("embedding", embed_done + done, embed_total)
+
+            embed_cb = _embed_cb
+
         entity_embeddings = (
-            self._embedding_model.embed_batch(entity_texts, show_progress=show_progress)
+            self._embedding_model.embed_batch(
+                entity_texts, show_progress=show_progress, on_progress=embed_cb
+            )
             if entity_texts
             else []
         )
+        embed_done += len(entity_texts)
 
         relation_embeddings = (
-            self._embedding_model.embed_batch(relation_texts, show_progress=show_progress)
+            self._embedding_model.embed_batch(
+                relation_texts, show_progress=show_progress, on_progress=embed_cb
+            )
             if relation_texts
             else []
         )
+        embed_done += len(relation_texts)
 
         passage_embeddings = (
-            self._embedding_model.embed_batch(passage_texts, show_progress=show_progress)
+            self._embedding_model.embed_batch(
+                passage_texts, show_progress=show_progress, on_progress=embed_cb
+            )
             if passage_texts
             else []
         )
+        embed_done += len(passage_texts)
+        if on_progress is not None and embed_total > 0:
+            on_progress("embedding", embed_total, embed_total)
 
         # Entity rows now carry no adjacency at all — every relation_ids /
         # passage_ids link is stored as a row in the edge collection. Pass
@@ -403,6 +433,16 @@ class VectorGraphRAG:
         if show_progress:
             logger.info("Writing to Milvus (mode=%s)...", mode)
 
+        # Single coarse step — Milvus inserts are typically fast relative to
+        # triplet extraction + embedding, so we just emit start/end markers.
+        index_total = (
+            len(self._graph_builder.entity_ids)
+            + len(self._graph_builder.relation_ids)
+            + len(self._graph_builder.passage_ids)
+        )
+        if on_progress is not None:
+            on_progress("indexing", 0, max(index_total, 1))
+
         use_upsert = mode == "append"
         # Use private methods for entities and relations
         self._store._insert_entities(
@@ -452,6 +492,9 @@ class VectorGraphRAG:
                 )
         if edges:
             self._store.insert_edges(edges, show_progress=show_progress, use_upsert=use_upsert)
+
+        if on_progress is not None:
+            on_progress("indexing", max(index_total, 1), max(index_total, 1))
 
         # Reset retriever to pick up new knowledge graph
         self._retriever = None

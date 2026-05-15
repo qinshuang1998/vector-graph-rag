@@ -5,7 +5,7 @@ Supports both HuggingFace models (e.g., facebook/contriever) and OpenAI models.
 Also supports instruction-based models like Qwen3-Embedding and BGE.
 """
 
-from typing import List, Literal, Optional, Union
+from typing import Callable, List, Literal, Optional, Union
 
 import numpy as np
 from tqdm import tqdm
@@ -379,6 +379,7 @@ class EmbeddingModel:
         batch_size: Optional[int] = None,
         show_progress: bool = False,
         text_type: Literal["query", "document"] = "query",
+        on_progress: Optional[Callable[[int, int], None]] = None,
     ) -> List[List[float]]:
         """
         Generate embeddings for multiple texts with batching.
@@ -388,6 +389,7 @@ class EmbeddingModel:
             batch_size: Number of texts per batch.
             show_progress: Whether to show progress bar.
             text_type: Type of text - "query" or "document" (affects instruction application).
+            on_progress: Optional callback ``(done, total)`` after each inner batch.
 
         Returns:
             List of embedding vectors.
@@ -401,8 +403,13 @@ class EmbeddingModel:
         batches = [texts[i : i + batch_size] for i in range(0, len(texts), batch_size)]
         iterator = tqdm(batches, desc="Generating embeddings") if show_progress else batches
 
+        total = len(texts)
+        done = 0
         for batch in iterator:
             embeddings = self._backend.encode(batch, text_type=text_type)
             all_embeddings.extend(embeddings.tolist())
+            done += len(batch)
+            if on_progress is not None:
+                on_progress(done, total)
 
         return all_embeddings
