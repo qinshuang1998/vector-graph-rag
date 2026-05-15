@@ -325,95 +325,11 @@ class VectorGraphRAG:
         relation_texts = self._graph_builder.get_relation_texts()
         passage_texts = self._graph_builder.get_passage_texts()
 
-        # Pooled progress across all three embed_batch calls so the caller sees
-        # a single monotonic ``done/total`` for the whole embedding phase.
-        embed_total = len(entity_texts) + len(relation_texts) + len(passage_texts)
-        embed_done = 0
-        embed_cb: Optional[Callable[[int, int], None]] = None
-        if on_progress is not None and embed_total > 0:
-            on_progress("embedding", 0, embed_total)
-
-            def _embed_cb(done: int, _total: int) -> None:
-                # done is the per-call progress; we add it to embed_done
-                # which is bumped after each call returns.
-                on_progress("embedding", embed_done + done, embed_total)
-
-            embed_cb = _embed_cb
-
-        entity_embeddings = (
-            self._embedding_model.embed_batch(
-                entity_texts, show_progress=show_progress, on_progress=embed_cb
-            )
-            if entity_texts
-            else []
-        )
-        embed_done += len(entity_texts)
-
-        relation_embeddings = (
-            self._embedding_model.embed_batch(
-                relation_texts, show_progress=show_progress, on_progress=embed_cb
-            )
-            if relation_texts
-            else []
-        )
-        embed_done += len(relation_texts)
-
-        passage_embeddings = (
-            self._embedding_model.embed_batch(
-                passage_texts, show_progress=show_progress, on_progress=embed_cb
-            )
-            if passage_texts
-            else []
-        )
-        embed_done += len(passage_texts)
-        if on_progress is not None and embed_total > 0:
-            on_progress("embedding", embed_total, embed_total)
-
-        # Entity rows now carry no adjacency at all — every relation_ids /
-        # passage_ids link is stored as a row in the edge collection. Pass
-        # ``None`` so :meth:`_insert_data` skips the per-row metadata update
-        # path entirely.
-        entity_metadatas: Optional[List[Dict[str, Any]]] = None
-
-        # Relation metadata keeps the structured triplet + the 2-element
-        # ``entity_ids`` (head/tail) inline because it never grows past two.
-        # ``passage_ids`` moved to the edge table.
-        relation_metadatas = []
-        for rid in self._graph_builder.relation_ids:
-            triplet = self._graph_builder.relation_id_to_triplet.get(rid)
-            entity_ids = self._graph_builder.relation_to_entity_ids.get(rid, [])
-
-            metadata: Dict[str, Any] = {
-                "entity_ids": entity_ids,
-            }
-            if triplet:
-                metadata["subject"] = triplet.subject
-                metadata["predicate"] = triplet.predicate
-                metadata["object"] = triplet.object
-
-            relation_metadatas.append(metadata)
-
-        # Passage metadata. Beyond entity/relation adjacency, forward any extra
-        # keys carried on ``Document.metadata`` (e.g. promoted scalar fields
-        # like ``created_ts`` that callers want indexed for retrieval-time
-        # filtering). Builder preserves document order, so positional zip is
-        # safe. Reserved keys consumed elsewhere in the pipeline are dropped.
-        _RESERVED_DOC_META = {"triplets", "section_type"}
-        doc_meta_by_id: Dict[str, Dict[str, Any]] = {
-            d.id: {k: v for k, v in (d.metadata or {}).items() if k not in _RESERVED_DOC_META}
-            for d in documents
-            if d.id
-        }
-        passage_metadatas = []
-        for pid in self._graph_builder.passage_ids:
-            meta: Dict[str, Any] = {
-                "entity_ids": self._graph_builder.passage_to_entity_ids.get(pid, []),
-                "relation_ids": self._graph_builder.passage_to_relation_ids.get(pid, []),
-            }
-            meta.update(doc_meta_by_id.get(pid, {}))
-            passage_metadatas.append(meta)
-
-        # Mode-dependent collection prep:
+        # Mode-dependent collection prep — done *before* embed/insert so each
+        # (embed → insert → drop refs) type loop below can release vectors as
+        # soon as Milvus has them. Previously the three embedding lists were
+        # all materialized first, then inserted, which peaked at roughly
+        # 3 × (#vectors × dim × 4 bytes) of float lists in heap.
         # - rebuild: legacy destructive path; the caller is presenting the
         #   complete corpus, so we drop + recreate.
         # - append: keep existing rows. Adjacency dedup is handled
@@ -429,46 +345,126 @@ class VectorGraphRAG:
         else:
             raise ValueError(f"unknown mode={mode!r}; expected 'rebuild' or 'append'")
 
-        # Insert / upsert into Milvus
+        use_upsert = mode == "append"
+
         if show_progress:
             logger.info("Writing to Milvus (mode=%s)...", mode)
 
-        # Single coarse step — Milvus inserts are typically fast relative to
-        # triplet extraction + embedding, so we just emit start/end markers.
+        # Pooled progress across all three embed_batch calls so the caller sees
+        # a single monotonic ``done/total`` for the whole embedding phase.
+        embed_total = len(entity_texts) + len(relation_texts) + len(passage_texts)
+        embed_done = 0
+        embed_cb: Optional[Callable[[int, int], None]] = None
+        if on_progress is not None and embed_total > 0:
+            on_progress("embedding", 0, embed_total)
+
+            def _embed_cb(done: int, _total: int) -> None:
+                # done is the per-call progress; we add it to embed_done
+                # which is bumped after each call returns.
+                on_progress("embedding", embed_done + done, embed_total)
+
+            embed_cb = _embed_cb
+
+        # ``indexing`` phase emits only its terminal marker — see the closing
+        # ``on_progress("indexing", ...)`` below. We can't emit "indexing 0"
+        # up front anymore because per-type inserts now run interleaved with
+        # ``embedding`` callbacks; the two phases would race in the UI bar.
         index_total = (
             len(self._graph_builder.entity_ids)
             + len(self._graph_builder.relation_ids)
             + len(self._graph_builder.passage_ids)
         )
-        if on_progress is not None:
-            on_progress("indexing", 0, max(index_total, 1))
 
-        use_upsert = mode == "append"
-        # Use private methods for entities and relations
-        self._store._insert_entities(
-            entity_texts,
-            ids=self._graph_builder.entity_ids,
-            embeddings=entity_embeddings,
-            metadatas=entity_metadatas,
-            show_progress=show_progress,
-            use_upsert=use_upsert,
-        )
-        self._store._insert_relations(
-            relation_texts,
-            ids=self._graph_builder.relation_ids,
-            embeddings=relation_embeddings,
-            metadatas=relation_metadatas,
-            show_progress=show_progress,
-            use_upsert=use_upsert,
-        )
-        self._store.insert_passages(
-            passage_texts,
-            ids=self._graph_builder.passage_ids,
-            embeddings=passage_embeddings,
-            metadatas=passage_metadatas,
-            show_progress=show_progress,
-            use_upsert=use_upsert,
-        )
+        # --- entities --------------------------------------------------------
+        # Entity rows carry no adjacency at all — every relation_ids /
+        # passage_ids link is stored as a row in the edge collection. Pass
+        # ``None`` so :meth:`_insert_data` skips the per-row metadata update
+        # path entirely.
+        if entity_texts:
+            entity_embeddings = self._embedding_model.embed_batch(
+                entity_texts, show_progress=show_progress, on_progress=embed_cb
+            )
+            embed_done += len(entity_texts)
+            self._store._insert_entities(
+                entity_texts,
+                ids=self._graph_builder.entity_ids,
+                embeddings=entity_embeddings,
+                metadatas=None,
+                show_progress=show_progress,
+                use_upsert=use_upsert,
+            )
+            del entity_embeddings
+
+        # --- relations -------------------------------------------------------
+        # Relation metadata keeps the structured triplet + the 2-element
+        # ``entity_ids`` (head/tail) inline because it never grows past two.
+        # ``passage_ids`` moved to the edge table.
+        if relation_texts:
+            relation_metadatas: List[Dict[str, Any]] = []
+            for rid in self._graph_builder.relation_ids:
+                triplet = self._graph_builder.relation_id_to_triplet.get(rid)
+                rmeta: Dict[str, Any] = {
+                    "entity_ids": self._graph_builder.relation_to_entity_ids.get(rid, []),
+                }
+                if triplet:
+                    rmeta["subject"] = triplet.subject
+                    rmeta["predicate"] = triplet.predicate
+                    rmeta["object"] = triplet.object
+                relation_metadatas.append(rmeta)
+            relation_embeddings = self._embedding_model.embed_batch(
+                relation_texts, show_progress=show_progress, on_progress=embed_cb
+            )
+            embed_done += len(relation_texts)
+            self._store._insert_relations(
+                relation_texts,
+                ids=self._graph_builder.relation_ids,
+                embeddings=relation_embeddings,
+                metadatas=relation_metadatas,
+                show_progress=show_progress,
+                use_upsert=use_upsert,
+            )
+            del relation_embeddings
+            del relation_metadatas
+
+        # --- passages --------------------------------------------------------
+        # Beyond entity/relation adjacency, forward any extra keys carried on
+        # ``Document.metadata`` (e.g. promoted scalar fields like
+        # ``created_ts`` that callers want indexed for retrieval-time
+        # filtering). Builder preserves document order, so positional zip is
+        # safe. Reserved keys consumed elsewhere in the pipeline are dropped.
+        if passage_texts:
+            _RESERVED_DOC_META = {"triplets", "section_type"}
+            doc_meta_by_id: Dict[str, Dict[str, Any]] = {
+                d.id: {k: v for k, v in (d.metadata or {}).items() if k not in _RESERVED_DOC_META}
+                for d in documents
+                if d.id
+            }
+            passage_metadatas: List[Dict[str, Any]] = []
+            for pid in self._graph_builder.passage_ids:
+                pmeta: Dict[str, Any] = {
+                    "entity_ids": self._graph_builder.passage_to_entity_ids.get(pid, []),
+                    "relation_ids": self._graph_builder.passage_to_relation_ids.get(pid, []),
+                }
+                pmeta.update(doc_meta_by_id.get(pid, {}))
+                passage_metadatas.append(pmeta)
+            del doc_meta_by_id
+            passage_embeddings = self._embedding_model.embed_batch(
+                passage_texts, show_progress=show_progress, on_progress=embed_cb
+            )
+            embed_done += len(passage_texts)
+            self._store.insert_passages(
+                passage_texts,
+                ids=self._graph_builder.passage_ids,
+                embeddings=passage_embeddings,
+                metadatas=passage_metadatas,
+                show_progress=show_progress,
+                use_upsert=use_upsert,
+            )
+            del passage_embeddings
+            del passage_metadatas
+
+        if on_progress is not None and embed_total > 0:
+            on_progress("embedding", embed_total, embed_total)
 
         # Edge table — the three logical adjacency relations that used to ride
         # as inline lists on vertex rows. Deterministic edge ids + upsert in

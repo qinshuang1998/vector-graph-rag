@@ -119,6 +119,21 @@ class LLMCache:
                     f.unlink()
                 self._cache.clear()
 
+    def clear_memory(self, model_name: Optional[str] = None) -> None:
+        """Drop the in-memory mirror while leaving on-disk caches intact.
+
+        After a long ingest the per-model dict can grow to tens of MB of LLM
+        responses and stay pinned for the life of the process — well past the
+        point at which the corresponding prompts will ever be retried. Calling
+        this at job-end releases that heap; the next ``get()`` lazy-reloads
+        from the JSON file on demand.
+        """
+        with self._lock:
+            if model_name:
+                self._cache.pop(model_name, None)
+            else:
+                self._cache.clear()
+
     def get_stats(self) -> Dict[str, int]:
         """Get cache statistics."""
         stats = {}
